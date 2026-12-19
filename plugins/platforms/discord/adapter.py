@@ -305,7 +305,7 @@ from gateway.platforms.helpers import (
     MessageDeduplicator, ThreadParticipationTracker, convert_table_to_bullets, is_discord_channel_obfuscated,
     numbered_clarify_choices, tag_safe_display_name,
 )
-from gateway.platforms.helpers import cancel_task, inline_document_text, skipped_attachment_notice
+from gateway.platforms.helpers import cancel_task, inline_document_text, skipped_attachment_notice, typing_pause_key
 from utils import atomic_json_write, env_float
 from gateway.platforms.base import (
     BasePlatformAdapter, ExecApprovalPrompt, SendResult, unauthorized_action_notice,
@@ -806,6 +806,12 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         self._dedup = MessageDeduplicator()
         # Reply threading mode: "off", "first" (default; first chunk only), "all" (every chunk).
         self._reply_to_mode: str = getattr(config, 'reply_to_mode', 'first') or 'first'
+        _raw_notifications = self.config.extra.get("notifications")
+        self._notifications_mode: str = (
+            _normalize_notifications_mode(_raw_notifications)
+            if _raw_notifications is not None
+            else "all"
+        )
         self._slash_commands: bool = self.config.extra.get("slash_commands", True)
         # Bot's last message ID per channel: lets history backfill skip the full channel.history() scan.
         self._last_self_message_id: dict[str, str] = {}
@@ -2515,6 +2521,14 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             logger.debug("Could not build reply-to reference: %s", e)
             return None
 
+    def _notification_kwargs(self, metadata: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        """In ``important`` mode suppress push notifications unless ``notify`` or ``is_approval_prompt``."""
+        if getattr(self, "_notifications_mode", "all") != "important":
+            return {}
+        if (metadata or {}).get("notify") or (metadata or {}).get("is_approval_prompt"):
+            return {}
+        return {"silent": True}
+
     async def send(
         self,
         chat_id: str,
@@ -2542,6 +2556,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 thread_id = metadata["thread_id"]
             nonconversational = _metadata_marks_nonconversational(metadata)
             final_delivery = bool(metadata and metadata.get("notify"))
+            notification_kwargs = self._notification_kwargs(metadata)
             if thread_id:
                 channel = await self._resolve_channel(thread_id)
                 if not channel:
@@ -2552,7 +2567,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                     return SendResult(success=False, error=f"Channel {chat_id} not found")
             # Forum channels reject channel.send() — create a thread post instead.
             if self._is_forum_parent(channel):
-                result = await self._send_to_forum(channel, content)
+                result = await self._send_to_forum(
+                    channel, content, notification_kwargs=notification_kwargs
+                )
                 return await self._record_response_async(reply_to, result, content, final_delivery, metadata)
             formatted = self.format_message(content)
             chunks = self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)
@@ -2564,7 +2581,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 else:  # "first" (default) or "off"
                     chunk_reference = reference if i == 0 else None
                 try:
-                    msg = await channel.send(content=chunk, reference=chunk_reference)
+                    msg = await channel.send(
+                        content=chunk, reference=chunk_reference, **notification_kwargs
+                    )
                 except Exception as e:
                     if chunk_reference is not None and self._is_reply_reference_rejected(e):
                         logger.warning(
@@ -2572,7 +2591,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                             self.name, reply_to,
                         )
                         reference = None
-                        msg = await channel.send(content=chunk, reference=None)
+                        msg = await channel.send(
+                            content=chunk, reference=None, **notification_kwargs
+                        )
                     else:
                         raise
                 message_ids.append(str(msg.id))
@@ -2611,15 +2632,24 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         message_id = str(getattr(starter_msg, "id", thread_id)) if starter_msg else thread_id
         return thread_channel, thread_id, starter_msg, message_id
 
-    async def _send_to_forum(self, forum_channel: Any, content: str) -> SendResult:
+    async def _send_to_forum(
+        self,
+        forum_channel: Any,
+        content: str,
+        *,
+        notification_kwargs: Optional[dict[str, Any]] = None,
+    ) -> SendResult:
         """Create a forum thread post with the message as starter (forum channels reject direct
         sends; name from the first line). Chunk failures land in ``raw_response['warnings']``."""
         formatted = self.format_message(content)
         chunks = self.truncate_message(formatted, self.MAX_MESSAGE_LENGTH)
         thread_name = _derive_forum_thread_name(content)
         starter_content = chunks[0] if chunks else thread_name
+        notify_kw = notification_kwargs or {}
         try:
-            thread = await forum_channel.create_thread(name=thread_name, content=starter_content)
+            thread = await forum_channel.create_thread(
+                name=thread_name, content=starter_content, **notify_kw
+            )
         except Exception as e:
             logger.error("[%s] Failed to create forum thread in %s: %s", self.name, forum_channel.id, e)
             return SendResult(success=False, error=f"Forum thread creation failed: {e}")
@@ -2628,7 +2658,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         warnings: list[str] = []
         for chunk in chunks[1:]:
             try:
-                msg = await thread_channel.send(content=chunk)
+                msg = await thread_channel.send(content=chunk, **notify_kw)
                 message_ids.append(str(msg.id))
             except Exception as e:
                 warning = f"Failed to send follow-up chunk to forum thread {thread_id}: {e}"
@@ -3641,16 +3671,21 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 logger.debug("[Discord] Admin notify via %s failed: %s", target, e)
 
     async def send_typing(self, chat_id: str, metadata=None) -> None:
-        """Start a persistent typing loop (POST typing every 12s; indicator lasts ~10s).
+        """Refresh Discord typing after 5s, before Discord's 10s expiry.
         TYPING_START is unreliable for bots in DMs; 429 sleeps ``retry_after``; CancelledError ends it."""
         if not self._client:
             return
         if chat_id in self._typing_tasks:
             return
+        pause_key = typing_pause_key(chat_id, metadata)
+        refresh_seconds = 5
 
         async def _typing_loop() -> None:
             try:
                 while True:
+                    if chat_id in self._typing_paused or pause_key in self._typing_paused:
+                        await asyncio.sleep(refresh_seconds)
+                        continue
                     try:
                         route = discord.http.Route(
                             "POST", "/channels/{channel_id}/typing", channel_id=chat_id,
@@ -3670,11 +3705,12 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                             return
                         await asyncio.sleep(retry_after)
                         continue
-                    await asyncio.sleep(12)
+                    await asyncio.sleep(refresh_seconds)
             except asyncio.CancelledError:
                 pass
             finally:
-                self._typing_tasks.pop(chat_id, None)
+                if self._typing_tasks.get(chat_id) is asyncio.current_task():
+                    self._typing_tasks.pop(chat_id, None)
         self._typing_tasks[chat_id] = asyncio.create_task(_typing_loop())
 
     async def stop_typing(self, chat_id: str) -> None:
@@ -6553,6 +6589,44 @@ def _apply_yaml_config(yaml_cfg: dict, discord_cfg: dict) -> dict | None:
     return seeded_extra or None
 
 
+_NOTIFICATION_MODES = ("all", "important")
+
+
+def _normalize_notifications_mode(raw: Any) -> str:
+    mode = str(raw or "").strip().lower()
+    if not mode:
+        return "all"
+    if mode not in _NOTIFICATION_MODES:
+        logger.warning(
+            "Unknown discord notifications mode '%s', defaulting to 'all' (valid: %s)",
+            mode, ", ".join(_NOTIFICATION_MODES),
+        )
+        return "all"
+    return mode
+
+
+def _resolve_notifications_mode() -> str:
+    """Resolve ``all`` or ``important`` from ``HERMES_DISCORD_NOTIFICATIONS`` or
+    the active profile's ``display.platforms.discord.notifications``."""
+    raw = os.getenv("HERMES_DISCORD_NOTIFICATIONS", "").strip()
+    if not raw:
+        from hermes_cli.config import cfg_get, load_config_readonly
+        cfg_val = cfg_get(load_config_readonly(), "display", "platforms", "discord", "notifications")
+        raw = "" if cfg_val is None else str(cfg_val).strip()
+    return _normalize_notifications_mode(raw)
+
+
+def _build_adapter(config: PlatformConfig) -> DiscordAdapter:
+    """Construct DiscordAdapter and apply plugin-local notification mode."""
+    adapter = DiscordAdapter(config)
+    if "notifications" not in (adapter.config.extra or {}):
+        try:
+            adapter._notifications_mode = _resolve_notifications_mode()
+        except Exception:
+            adapter._notifications_mode = "all"
+    return adapter
+
+
 _is_connected = _env_is_connected("DISCORD_BOT_TOKEN")
 
 
@@ -6569,7 +6643,7 @@ def register(ctx) -> None:
         name="discord",
         **DASHBOARD_CARD,
         label="Discord",
-        adapter_factory=DiscordAdapter,
+        adapter_factory=_build_adapter,
         check_fn=discord_deps_present,
         ensure_deps_fn=check_discord_requirements,
         is_connected=_is_connected,

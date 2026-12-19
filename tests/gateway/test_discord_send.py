@@ -256,6 +256,146 @@ async def test_typing_restartable_after_error():
         "Should restart typing after previous failure"
 
 
+@pytest.mark.asyncio
+async def test_typing_refresh_waits_five_seconds(monkeypatch):
+    from plugins.platforms.discord import adapter as discord_adapter
+
+    adapter = DiscordAdapter(PlatformConfig(enabled=True, token="test-token"))
+    request = AsyncMock()
+    adapter._client = SimpleNamespace(http=SimpleNamespace(request=request))
+    sleeping = asyncio.Event()
+    waits = []
+
+    async def sleep(seconds):
+        waits.append(seconds)
+        sleeping.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(discord_adapter, "asyncio", SimpleNamespace(
+        sleep=sleep, create_task=asyncio.create_task,
+        current_task=asyncio.current_task, CancelledError=asyncio.CancelledError,
+    ))
+    try:
+        await adapter.send_typing("12345")
+        await asyncio.wait_for(sleeping.wait(), timeout=5)
+        request.assert_awaited_once()
+        assert waits == [5]
+    finally:
+        await adapter.stop_typing("12345")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pause_key", ["12345", ("12345", "thread")])
+async def test_running_discord_typing_respects_pause_and_resume(monkeypatch, pause_key):
+    from plugins.platforms.discord import adapter as discord_adapter
+
+    adapter = DiscordAdapter(PlatformConfig(enabled=True, token="test-token"))
+    request = AsyncMock()
+    adapter._client = SimpleNamespace(http=SimpleNamespace(request=request))
+    ticks = asyncio.Queue()
+
+    async def sleep(_seconds):
+        tick = asyncio.Event()
+        ticks.put_nowait(tick)
+        await tick.wait()
+
+    monkeypatch.setattr(discord_adapter, "asyncio", SimpleNamespace(
+        sleep=sleep, create_task=asyncio.create_task,
+        current_task=asyncio.current_task, CancelledError=asyncio.CancelledError,
+    ))
+    try:
+        await adapter.send_typing("12345", metadata={"thread_id": "thread"})
+        tick = await asyncio.wait_for(ticks.get(), timeout=5)
+        request.assert_awaited_once()
+        adapter.pause_typing_for_chat(pause_key)
+        tick.set()
+        tick = await asyncio.wait_for(ticks.get(), timeout=5)
+        request.assert_awaited_once()
+        adapter.resume_typing_for_chat(pause_key)
+        tick.set()
+        await asyncio.wait_for(ticks.get(), timeout=5)
+        assert request.await_count == 2
+    finally:
+        await adapter.stop_typing("12345")
+
+
+@pytest.mark.asyncio
+async def test_typing_replacement_remains_stoppable_during_old_task_cleanup():
+    """An old timer must not unregister a newer timer started while stop awaits it."""
+    adapter = DiscordAdapter(PlatformConfig(enabled=True, token="test-token"))
+    old_started = asyncio.Event()
+    old_cancelled = asyncio.Event()
+    release_old = asyncio.Event()
+    replacement_started = asyncio.Event()
+    timers = []
+
+    async def request(_route):
+        timers.append(asyncio.current_task())
+        if len(timers) == 1:
+            old_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                old_cancelled.set()
+                await release_old.wait()
+                raise
+        else:
+            replacement_started.set()
+
+    adapter._client = SimpleNamespace(http=SimpleNamespace(request=request))
+    stop = None
+    try:
+        await adapter.send_typing("12345")
+        await asyncio.wait_for(old_started.wait(), timeout=5)
+        stop = asyncio.create_task(adapter.stop_typing("12345"))
+        await asyncio.wait_for(old_cancelled.wait(), timeout=5)
+        await adapter.send_typing("12345")
+        await asyncio.wait_for(replacement_started.wait(), timeout=5)
+        replacement = timers[-1]
+        release_old.set()
+        await asyncio.wait_for(stop, timeout=5)
+
+        assert adapter._typing_tasks.get("12345") is replacement
+        await adapter.stop_typing("12345")
+        assert replacement.done()
+        assert "12345" not in adapter._typing_tasks
+    finally:
+        release_old.set()
+        for task in timers:
+            task.cancel()
+        await asyncio.gather(*timers, return_exceptions=True)
+        if stop is not None:
+            await asyncio.gather(stop, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_typing_stop_is_idempotent_and_does_not_stop_other_channels():
+    adapter = DiscordAdapter(PlatformConfig(enabled=True, token="test-token"))
+    started = {chat_id: asyncio.Event() for chat_id in ("123", "456")}
+
+    async def request(_route):
+        task = asyncio.current_task()
+        for chat_id, registered in adapter._typing_tasks.items():
+            if registered is task:
+                started[chat_id].set()
+                return
+        raise AssertionError("typing request has no registered task")
+
+    adapter._client = SimpleNamespace(http=SimpleNamespace(request=request))
+    try:
+        await adapter.send_typing("123")
+        await adapter.send_typing("456")
+        await asyncio.wait_for(asyncio.gather(*(event.wait() for event in started.values())), timeout=5)
+        other = adapter._typing_tasks["456"]
+        await adapter.stop_typing("123")
+        await adapter.stop_typing("123")
+        assert "123" not in adapter._typing_tasks
+        assert adapter._typing_tasks["456"] is other and not other.done()
+    finally:
+        await adapter.stop_typing("123")
+        await adapter.stop_typing("456")
+
+
 # ---------------------------------------------------------------------------
 # #66797 — outbound MEDIA video must reach channel.send as a real attachment
 # ---------------------------------------------------------------------------
@@ -549,3 +689,97 @@ async def test_handoff_direct_create_requests_public_thread(tmp_path, monkeypatc
 
     assert thread_id == "9001"
     assert create_thread.await_args.kwargs["type"] is discord.ChannelType.public_thread
+
+
+@pytest.mark.asyncio
+async def test_notifications_important_silences_interim_and_notifies_final(monkeypatch, tmp_path):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    adapter = DiscordAdapter(
+        PlatformConfig(enabled=True, token="***", extra={"notifications": "important"})
+    )
+    send = AsyncMock(return_value=SimpleNamespace(id=101))
+    channel = SimpleNamespace(id=555, send=send)
+    adapter._client = SimpleNamespace(
+        get_channel=lambda _cid: channel,
+        fetch_channel=AsyncMock(),
+    )
+
+    # Interim / progress message (no notify flag) -> silent=True
+    res = await adapter.send("555", "Working on it...")
+    assert res.success is True
+    assert send.await_args.kwargs.get("silent") is True
+
+    # Final reply (notify=True) -> normal push notification (no silent kwarg)
+    send.reset_mock()
+    res = await adapter.send("555", "Final answer", metadata={"notify": True})
+    assert res.success is True
+    assert "silent" not in send.await_args.kwargs
+
+    # Approval prompt metadata -> normal push notification
+    send.reset_mock()
+    res = await adapter.send("555", "Approve?", metadata={"is_approval_prompt": True})
+    assert res.success is True
+    assert "silent" not in send.await_args.kwargs
+
+
+@pytest.mark.asyncio
+async def test_notifications_important_applies_to_forum_starter_and_continuations(monkeypatch, tmp_path):
+    import discord
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    adapter = DiscordAdapter(
+        PlatformConfig(enabled=True, token="***", extra={"notifications": "important"})
+    )
+    continuation_send = AsyncMock(return_value=SimpleNamespace(id=202))
+    thread_obj = SimpleNamespace(id=200, send=continuation_send)
+    starter_msg = SimpleNamespace(id=201)
+    create_thread = AsyncMock(
+        return_value=SimpleNamespace(thread=thread_obj, message=starter_msg)
+    )
+    forum_channel = discord.ForumChannel()
+    forum_channel.id = 777
+    forum_channel.create_thread = create_thread
+    adapter._client = SimpleNamespace(
+        get_channel=lambda _cid: forum_channel,
+        fetch_channel=AsyncMock(),
+    )
+
+    long_text = ("a" * 1950) + "\n\n" + ("b" * 200)
+
+    # Interim forum post -> silent=True on starter and continuation
+    res = await adapter.send("777", long_text)
+    assert res.success is True
+    assert create_thread.await_args.kwargs.get("silent") is True
+    assert continuation_send.await_args.kwargs.get("silent") is True
+
+    # Final forum post (notify=True) -> no silent kwarg on starter or continuation
+    create_thread.reset_mock()
+    continuation_send.reset_mock()
+    res = await adapter.send("777", long_text, metadata={"notify": True})
+    assert res.success is True
+    assert "silent" not in create_thread.await_args.kwargs
+    assert "silent" not in continuation_send.await_args.kwargs
+
+
+def test_build_adapter_resolves_discord_notifications_mode(monkeypatch, tmp_path):
+    from plugins.platforms.discord.adapter import _build_adapter
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.delenv("HERMES_DISCORD_NOTIFICATIONS", raising=False)
+    (tmp_path / "config.yaml").write_text(
+        "display:\n  platforms:\n    discord:\n      notifications: important\n",
+        encoding="utf-8",
+    )
+
+    adapter = _build_adapter(PlatformConfig(enabled=True, token="***"))
+    assert adapter._notifications_mode == "important"
+
+    # Env var overrides config.yaml
+    monkeypatch.setenv("HERMES_DISCORD_NOTIFICATIONS", "all")
+    adapter_env = _build_adapter(PlatformConfig(enabled=True, token="***"))
+    assert adapter_env._notifications_mode == "all"
+
+    # Invalid value falls back to "all"
+    monkeypatch.setenv("HERMES_DISCORD_NOTIFICATIONS", "bogus")
+    adapter_bad = _build_adapter(PlatformConfig(enabled=True, token="***"))
+    assert adapter_bad._notifications_mode == "all"
