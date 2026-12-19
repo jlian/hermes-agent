@@ -69,6 +69,38 @@ def roundtrip(agent):
     return replay
 
 
+def test_distinct_calls_with_shared_response_item_id_replay_both_results(roundtrip):
+    output = [
+        Item(type="function_call", id="fc_shared", call_id="call_a", name="fixture_read",
+             arguments='{"path":"alpha"}', status="completed"),
+        Item(type="function_call", id="fc_shared", call_id="call_b", name="fixture_read",
+             arguments="{}", status="completed"),
+    ]
+    _, wire = roundtrip(Item(status="completed", output=output))
+    assert [item["call_id"] for item in wire if "call_id" in item] == [
+        "call_a", "call_b", "call_a", "call_b",
+    ]
+
+
+def test_duplicate_filter_replays_mixed_turn_with_original_provider_order(roundtrip):
+    populated = Item(type="function_call", id="fc_a", call_id="call_a", name="fixture_read",
+                     arguments='{"path":"alpha"}', status="completed")
+    empty_duplicate = Item(type="function_call", id="fc_a", call_id="call_a", name="fixture_read",
+                           arguments="{}", status="completed")
+    output = [populated, empty_duplicate, _message("Checking.", phase="commentary"),
+              _reasoning("middle"), _call("call_b")]
+    _, wire = roundtrip(Item(status="completed", output=output))
+    assert [item["type"] for item in wire] == [
+        "function_call", "message", "reasoning", "function_call",
+        "function_call_output", "function_call_output",
+    ]
+    assert [item["call_id"] for item in wire if "call_id" in item] == [
+        "call_a", "call_b", "call_a", "call_b",
+    ]
+    assert wire[0]["arguments"] == '{"path":"alpha"}'
+    assert wire[2]["encrypted_content"] == "middle"
+
+
 def test_mixed_output_replays_in_provider_order_with_safe_ids(roundtrip):
     output = [_reasoning("one"), _message("Checking.", phase="commentary"), _call("call_a"),
               _reasoning("two"), _call("call_b")]

@@ -493,6 +493,139 @@ def test_normalize_codex_response_treats_summary_only_reasoning_as_incomplete():
     assert assistant_message.codex_reasoning_items is None
 
 
+def test_duplicate_filter_preserves_original_output_positions_for_replay():
+    response = SimpleNamespace(status="completed", output=[
+        SimpleNamespace(type="function_call", id="fc_1", call_id="call_1",
+                        name="write_file", arguments='{"path":"x"}'),
+        SimpleNamespace(type="function_call", id="fc_1", call_id="call_1",
+                        name="write_file", arguments="{}"),
+        SimpleNamespace(type="message", id="msg_1", phase="commentary",
+                        content=[SimpleNamespace(type="output_text", text="Working")]),
+        SimpleNamespace(type="reasoning", id="rs_1", encrypted_content="encrypted", summary=[]),
+        SimpleNamespace(type="function_call", id="fc_2", call_id="call_2",
+                        name="skills_list", arguments="{}"),
+    ])
+    message, _ = _normalize_codex_response(response, issuer_kind="codex_backend")
+    assert [call._codex_output_index for call in message.tool_calls] == [0, 4]
+    assert message.codex_message_items[0]["_codex_output_index"] == 2
+    assert message.codex_reasoning_items[0]["_codex_output_index"] == 3
+    history = [{"role": "assistant", "content": message.content,
+                "tool_calls": [vars(call) | {"function": vars(call.function)} for call in message.tool_calls],
+                "codex_message_items": message.codex_message_items,
+                "codex_reasoning_items": message.codex_reasoning_items}]
+    replay = _chat_messages_to_responses_input(history, current_issuer_kind="codex_backend")
+    assert [item["type"] for item in replay] == ["function_call", "message", "reasoning", "function_call"]
+    assert [item["name"] for item in replay if item["type"] == "function_call"] == ["write_file", "skills_list"]
+
+
+@pytest.mark.parametrize("first,second,expected", [
+    ('{}', '{}', ['{}', '{}']),
+    ('{}', '{"x":1}', ['{}', '{"x":1}']),
+    ('{"x":1}', '{ }', ['{"x":1}', '{ }']),
+    ('{"x":1}', '{"x":2}', ['{"x":1}', '{"x":2}']),
+    ('{"x":1}', '{}', ['{"x":1}']),
+])
+def test_duplicate_filter_preserves_original_order_and_exact_argument_semantics(first, second, expected):
+    response = SimpleNamespace(status="completed", output=[
+        SimpleNamespace(type="function_call", id="fc_1", call_id="call_1", name="tool", arguments=value)
+        for value in (first, second)
+    ])
+    message, _ = _normalize_codex_response(response, issuer_kind="codex_backend")
+    assert [call.function.arguments for call in message.tool_calls] == expected
+
+
+def test_custom_tool_empty_duplicate_is_filtered_by_input():
+    response = SimpleNamespace(status="completed", output=[
+        SimpleNamespace(type="custom_tool_call", id="fc_1", call_id="call_1", name="tool", input=value)
+        for value in ('{"x":1}', '{}')
+    ])
+    message, _ = _normalize_codex_response(response, issuer_kind="codex_backend")
+    assert [call.function.arguments for call in message.tool_calls] == ['{"x":1}']
+
+
+def test_incomplete_function_call_does_not_suppress_valid_empty_call():
+    response = SimpleNamespace(status="completed", output=[
+        SimpleNamespace(type="function_call", status="in_progress", id="fc_1", call_id="call_1",
+                        name="tool", arguments='{"x":1}'),
+        SimpleNamespace(type="function_call", status="completed", id="fc_1", call_id="call_1",
+                        name="tool", arguments='{}'),
+    ])
+    message, _ = _normalize_codex_response(response, issuer_kind="codex_backend")
+    assert [call.function.arguments for call in message.tool_calls] == ['{}']
+
+
+def test_normalize_codex_response_drops_empty_duplicate_tool_call():
+    response = SimpleNamespace(
+        status="completed",
+        output=[
+            SimpleNamespace(
+                type="function_call", id="fc_123", call_id="call_123",
+                name="write_file", arguments='{"path":"/tmp/note","content":"hello"}',
+            ),
+            SimpleNamespace(
+                type="function_call", id="fc_123", call_id="call_123",
+                name="write_file", arguments="{}",
+            ),
+        ],
+    )
+
+    message, finish_reason = _normalize_codex_response(response, issuer_kind="codex_backend")
+
+    assert finish_reason == "tool_calls"
+    assert len(message.tool_calls) == 1
+    assert message.tool_calls[0].function.arguments == '{"path":"/tmp/note","content":"hello"}'
+
+
+@pytest.mark.parametrize(
+    "populated_id,empty_id,populated_name,empty_name",
+    [
+        ("call_1", "call_2", "write_file", "write_file"),
+        ("call_1", "call_1", "write_file", "skills_list"),
+    ],
+)
+def test_empty_call_with_distinct_identity_is_preserved(
+    populated_id, empty_id, populated_name, empty_name,
+):
+    response = SimpleNamespace(
+        status="completed",
+        output=[
+            SimpleNamespace(
+                type="function_call", id="fc_shared", call_id=populated_id,
+                name=populated_name, arguments='{"path":"/tmp/note","content":"hello"}',
+            ),
+            SimpleNamespace(
+                type="function_call", id="fc_shared", call_id=empty_id,
+                name=empty_name, arguments="{}",
+            ),
+        ],
+    )
+
+    message, finish_reason = _normalize_codex_response(response, issuer_kind="codex_backend")
+
+    assert finish_reason == "tool_calls"
+    assert len(message.tool_calls) == 2
+    assert message.tool_calls[1].function.arguments == "{}"
+
+
+def test_normalize_codex_response_preserves_no_argument_calls():
+    response = SimpleNamespace(
+        status="completed",
+        output=[
+            SimpleNamespace(
+                type="function_call", id=f"fc_{index}", call_id=f"call_{index}",
+                name="skills_list", arguments="{}",
+            )
+            for index in range(2)
+        ],
+    )
+
+    message, finish_reason = _normalize_codex_response(response, issuer_kind="codex_backend")
+
+    assert finish_reason == "tool_calls"
+    assert len(message.tool_calls) == 2
+    assert all(call.function.arguments == "{}" for call in message.tool_calls)
+
+
 # ---------------------------------------------------------------------------
 # Server-side built-in tool calls (xAI native web_search, code interpreter,
 # etc.) come back as discrete ``*_call`` output items that xAI's

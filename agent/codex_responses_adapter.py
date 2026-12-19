@@ -1570,6 +1570,13 @@ class _OutputScan:
             elif item_type == "custom_tool_call" or (item_type == "function_call" and item_status not in _INCOMPLETE_STATUSES):
                 call = _response_tool_call(item, item_type, len(self.tool_calls))
                 call._codex_output_index = output_index
+                if call.function.arguments == "{}" and any(
+                    previous.id == call.id
+                    and previous.function.name == call.function.name
+                    and previous.function.arguments != "{}"
+                    for previous in self.tool_calls
+                ):
+                    continue
                 self.tool_calls.append(call)
 
     def _timing(
