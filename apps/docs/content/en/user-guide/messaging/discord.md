@@ -846,6 +846,19 @@ For the full setup and operational guide, see:
 - [Voice Mode](../features/voice-mode.md)
 - [Use Voice Mode with Hermes](../../guides/use-voice-mode-with-hermes.md)
 
+#### Optional Nemotron input for chained calls
+
+`hermes config set discord.nemotron_streaming true` makes ordinary Discord voice calls
+transcribe through a prewarmed Nemotron server behind a private SSH local forward at
+`127.0.0.1:18083` on the gateway. Enable this only after the forward and the version-1
+NDJSON backend are ready. The gateway sends only authorized speakers' microphone audio,
+never posts partials, and submits a final only at the existing Discord silence boundary
+when the streamed audio matches the canonical recording. On failure it drops the turn,
+with a rate-limited silent retry notice for eligible speech in the bound text channel.
+It never invokes batch Whisper in this mode. Set `discord.nemotron_streaming` to `false`
+and reload the gateway to restore the ordinary batch input path. This does not change
+Grok live calls, audio attachments, text routing, approvals, or reply playback.
+
 ### Voice Channel Audio Effects (ambient + verbal acks)
 
 When the bot is in a voice channel, you can give it a more conversational feel: a short verbal acknowledgement ("let me look into that") before it starts working, and a subtle ambient "thinking" bed that plays underneath while tools run — the speech ducks the ambient down and swells it back when finished, similar to Grok voice mode.
@@ -876,7 +889,21 @@ Notes:
 - The acknowledgement fires at most once per turn, only when the bot is in a voice channel and the mixer is active. It uses your configured TTS provider.
 - `ambient_path` accepts any file `ffmpeg` can decode; it's looped seamlessly. Leave it empty to use the built-in synthesised pad (no asset needed).
 - All settings live in `config.yaml` (not `.env`) — they're behavioral, not secrets.
-- When `voice_fx.enabled` is `false`, voice playback uses the original one-shot path and nothing changes.
+- With voice effects and committed reply playback both off, classic voice playback uses the original one-shot path.
+
+### Committed reply playback
+
+`discord.voice_fx.committed_reply_playout: true` opts classic Discord voice-channel replies into segmented playback. It is off by default. For eligible multi-sentence replies, Hermes starts speaking the opening sentence while the configured TTS provider renders the rest. Synthesis starts only after the final reply is ready, not while the model or tools are running. Text delivery, session history, and approval handling are unchanged.
+
+This option can be used with `voice_fx.enabled: false`: it uses a silent-idle mixer without enabling ambience or vocal acknowledgements. If segmented playback cannot start, Hermes uses whole-reply audio. If the rest fails after speech begins, Hermes lets the queued audio finish without replaying it, and the full answer remains in text. This setting does not add barge-in and does not apply to Discord voice notes or realtime supervisor speech.
+
+Muting replies or changing calls drops audio from the old reply that has not yet been sent. It cannot recall packets already sent to Discord.
+
+### Early opening sentence (opt-in, verified route only)
+
+With `discord.voice_fx.committed_reply_playout: true`, `discord.voice_fx.spoken_turn_streaming: true` enables an eligible opening sentence on the verified Tomahawk Glimmer Chat Completions route. It is off by default. Other routes, ambiguous text, retries, and the generic interim-commentary callback do not start speech. This does not depend on Discord text edits. Reasoning, tool calls and arguments, tool status, and approval prompts are not narration inputs. The speech script is checked by the chat-egress redactor before and after normalization, before it is split into synthesis requests.
+
+An eligible opening can start before generation finishes, including before a later tool runs. Tools do not wait for synthesis. The final written reply, approvals and history use their normal paths. Kokoro still synthesizes a complete audio clip per segment; this does not stream native PCM from Kokoro or add barge-in. If early speech fails before any speech packet is sent, a successful reply can fall back to normal playback. After a speech packet is sent, Hermes never replays the whole reply to recover missing audio. If the model fails or revises the opening, rely on the written reply: an already-sent packet cannot be recalled.
 
 
 ## Forum Channels

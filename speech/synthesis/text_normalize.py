@@ -286,6 +286,10 @@ def flatten_newlines_for_payload(text: str) -> str:
     return text.strip()
 
 
+class PreparedSpeechText(str):
+    """An internal speech script already normalized under an egress policy."""
+
+
 def prepare_spoken_text(text: str, max_chars: int | None = 4000) -> str:
     """Return a TTS-friendly script from assistant text (deterministic cleanup, not a rewrite).
     Pipeline: non-spoken blocks > Markdown > symbols/units > identifier-dense tokens >

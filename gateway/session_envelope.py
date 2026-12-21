@@ -177,6 +177,16 @@ def _validate_native(runner, event, provenance=None, fresh_roles=False):
     for name in _VOICE_FIELDS:
         if type(getattr(event, name)) is not bool:
             _refuse(event, 'invalid_params', name)
+    if event._voice_call_generation is not None:
+        # Realtime consults deliberately enter as literal text so classic TTS and
+        # slash commands cannot claim them. They still carry the same call fence.
+        bound_consult = (event.message_type == MessageType.TEXT and event.voice_consult is True
+                         and event.allow_gateway_control is False)
+        if (source.platform.value != 'discord' or not (event.message_type == MessageType.VOICE or bound_consult)
+                or not isinstance(event._voice_call_generation, str)):
+            _refuse(event, 'invalid_params', '_voice_call_generation')
+        if runner._chained_voice_event_is_stale(event):
+            raise AuthorityRefusal('stale_generation', field='voice_call')
     skill = event.auto_skill
     if not (skill is None or isinstance(skill, str)
             or isinstance(skill, list) and all(isinstance(item, str) for item in skill)):
@@ -299,6 +309,8 @@ def _snapshot_native(runner, event, provenance, fresh_roles=False, encoded_sourc
         if event._goal_round:
             envelope['event']['_goal_round'] = event._goal_round
     envelope['event'].update({name: True for name in _VOICE_FIELDS if getattr(event, name) is True})
+    if event._voice_call_generation is not None:
+        envelope['event']['_voice_call_generation'] = event._voice_call_generation
     if metadata := _native_metadata(event):
         envelope['event']['metadata'] = metadata
     # COMMAND that passed admission is path text (``/Users/x is broken``): replay it as text.

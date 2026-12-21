@@ -1535,6 +1535,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "approval_mentions": False,
         # Voice-channel inactivity timeout (seconds); 0 = stay until `/voice leave`.
         "voice_channel_inactivity_timeout_seconds": 300,
+        "nemotron_streaming": False,  # chained microphone input through the local SSH forward
         # Minimum seconds before force-stopping a VC playback; the adapter probes clip duration and
         # extends this floor so long TTS isn't cut off.
         "voice_playback_timeout_seconds": 120,
@@ -1542,6 +1543,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # "thinking" bed, verbal acks and TTS OVERLAP (ambient ducked) vs stop-and-swap.
         "voice_fx": {
             "enabled": False,  # master switch for the mixer subsystem
+            "committed_reply_playout": False,  # pipeline the first sentence of a finalized call reply
+            "spoken_turn_streaming": False,  # opt in to early openings on the verified Glimmer route
             "ambient_enabled": True,  # play the idle "thinking" bed while tools run
             "ambient_path": "",  # custom loop audio file; "" = synthesised pad
             "ambient_gain": 0.18,  # idle bed loudness, 0.0–1.0

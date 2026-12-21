@@ -2701,6 +2701,10 @@ class _StreamingCall(StreamingWaitMonitor):
             if current:
                 self.stream_attempt_state["cancelled"].add(current)
         if current:
+            if stream_writer_is_current(self.agent, self._writer_token or 0):
+                abort_speech = getattr(self.agent, "spoken_stream_failure_callback", None)
+                if callable(abort_speech):
+                    self._quiet(abort_speech)
             logger.debug("Marked stream attempt %s cancelled: %s", current, reason)
 
     def _stream_attempt_is_active(self, stream_attempt_id: int) -> bool:
@@ -2963,6 +2967,56 @@ class _StreamingCall(StreamingWaitMonitor):
 
         llamacpp = _streams_llamacpp(self.agent)
 
+        # Deliberately pin the route inspected with synthetic Basalt traffic.
+        # A model alias alone (or an SSE-looking display callback) proves nothing.
+        model, provider, base_url, mode = self._request_route
+        glimmer_url = "https://llm.tomahawk.jlian.co/v1"
+        speech_eligible = (stream_attempt_id == 1 and mode == "chat_completions"
+                           and provider in {"custom", "custom:tomahawk"}
+                           and base_url.rstrip("/") == glimmer_url
+                           and self.api_kwargs.get("model") == model == "glimmer-local"
+                           and callable(getattr(self.agent, "spoken_delta_callback", None)))
+        speech_writer = None
+        speech_accepted = False
+        speech_invalid = False
+
+        def revoke_speech():
+            nonlocal speech_invalid
+            speech_invalid = True
+            abort = getattr(self.agent, "spoken_stream_failure_callback", None)
+            if speech_writer is not None and callable(abort):
+                self._quiet(abort)
+
+        def speech_current():
+            return (not speech_invalid and not self.agent._interrupt_requested
+                    and self._live_route() == self._request_route
+                    and self._stream_attempt_is_active(stream_attempt_id)
+                    and (speech_accepted or (speech_writer is not None
+                         and self.agent._stream_writer_is_current(speech_writer))))
+
+        def emit_chat_text(text, chunk):
+            nonlocal speech_writer
+            response = self._attempt_stream_response
+            if not speech_eligible or speech_invalid:
+                self._emit_text(text)
+                return
+            if (response is None or getattr(getattr(stream, "_raw_stream_resource", None), "response", None) is not response
+                    or not self._writer_token or speech_writer not in (None, self._writer_token)
+                    or len(chunk.choices) != 1 or getattr(chunk, "model", None) != model
+                    or upstream_provider is not None or not response_id or getattr(chunk, "id", None) != response_id
+                    or str(getattr(response, "url", "")) != glimmer_url + "/chat/completions"):
+                revoke_speech()
+                self._emit_text(text)
+                return
+            from agent.stream_delivery import spoken_wire_attempt
+
+            speech_writer = self._writer_token
+            token = spoken_wire_attempt.set((self.agent, speech_current))
+            try:
+                self._emit_text(text)
+            finally:
+                spoken_wire_attempt.reset(token)
+
         def _open_stream(next_api_kwargs: dict[str, Any]):
             timeout = _httpx.Timeout(connect=conn_cap, read=read_timeout, write=base_timeout, pool=conn_cap)
             if llamacpp:
@@ -3087,13 +3141,15 @@ class _StreamingCall(StreamingWaitMonitor):
                         # A shim cannot follow text already released to the display, so the
                         # whole-content re-join runs only until the first emitted delta.
                         or (not self.deltas_were_sent["yes"] and router_timeout_shim_may_follow("".join(content_parts)))):
+                    if speech_eligible:
+                        revoke_speech()
                     pending_text_parts.append(delta_content)
                     pending = "".join(pending_text_parts)
                     if not (_provider_stream_text_may_be_sse(pending) or router_timeout_shim_may_follow(pending)):
                         _flush_pending_stream_text()
                     continue
                 else:
-                    self._emit_text(delta_content)
+                    emit_chat_text(delta_content, chunk)
 
             delta_tool_calls = getattr(delta, "tool_calls", None)
             if delta_tool_calls:
@@ -3114,12 +3170,21 @@ class _StreamingCall(StreamingWaitMonitor):
         if self._stream_attempt_was_cancelled(stream_attempt_id):
             raise _httpx.RemoteProtocolError(f"stream attempt {stream_attempt_id} was superseded")
         if stream.final_response is not None:
+            revoke_speech()
             return self._adopt_final_response(stream.final_response)
         response = self._finish_chat_stream(stream, role, content_parts, reasoning_parts, tool_calls_acc,
             "length" if runaway else finish_reason, model_name, usage_obj, flush_pending=_flush_pending_stream_text,
             response_id=response_id, upstream_provider=upstream_provider, reasoning_details=reasoning_details,
             refusal_parts=refusal_parts)
         carriers.apply(response)
+        if speech_writer is not None:
+            # No clean terminal, refusal, tool truncation or runaway validates
+            # an attempt. Revoke buffered/retained PCM before returning to the turn.
+            effective_finish = response.choices[0].finish_reason if response.choices else None
+            if finish_reason in {"stop", "tool_calls"} and finish_reason == effective_finish and not runaway:
+                speech_accepted = True
+            else:
+                revoke_speech()
         if runaway:
             # Cut, not finished: the length path ends the turn on this mark instead of continuing.
             response._runaway_repetition = True

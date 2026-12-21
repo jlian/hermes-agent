@@ -219,6 +219,13 @@ class GatewayTurnProgressMixin:
             self._progress_subagent_notice(preview, kwargs)
             return
         self._progress_live_status(event_type, tool_name, args)
+        foundry = getattr(ctx, 'foundry_update', None)
+        if (foundry is not None and event_type == 'tool.started' and tool_name
+                and tool_name not in {'_thinking', 'clarify'} and ctx._run_still_current()):
+            loop = ctx._loop_for_step
+            if loop is not None and not loop.is_closed():
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(foundry, 'thinking', f'Hermes started the {tool_name} tool.')
         # "log" mode: append tool.started lines to the log queue, silent in chat. Handled before
         # the progress_queue guard because log mode runs without a chat progress queue.
         if ctx.log_queue is not None and event_type == "tool.started" and tool_name and tool_name != "_thinking":

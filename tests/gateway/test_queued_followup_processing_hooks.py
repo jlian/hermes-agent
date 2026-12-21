@@ -12,10 +12,13 @@ Signal, ...) silently skips the acknowledgement for mid-turn messages.
 
 import asyncio
 import importlib
+import json
 import sys
 import threading
 import types
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -165,6 +168,106 @@ async def test_queue_terminal_presentation_belongs_to_last_turn(monkeypatch, tmp
 
 def _source():
     return SessionSource(platform=Platform.TELEGRAM, chat_id="4242", chat_type="dm")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", [
+    "current-voice", "stale-after-prepare", "stale-before-worker", "call-ended-after-worker", "text-after-voice",
+])
+async def test_classic_discord_queue_keeps_the_followups_voice_ownership(monkeypatch, tmp_path, case):
+    from gateway.config import GatewayConfig
+    from gateway.run import GatewayRunner
+    from plugins.platforms.discord.adapter import DiscordAdapter
+
+    _TwoTurnAgent.calls = []
+    _install_fake_agent(monkeypatch, tmp_path, _TwoTurnAgent)
+    monkeypatch.setenv("DISCORD_ALLOWED_USERS", "42")
+    adapter = DiscordAdapter(PlatformConfig(enabled=True, token="fixture", typing_indicator=False))
+    runner = GatewayRunner(GatewayConfig())
+    runner.adapters = {Platform.DISCORD: adapter}
+    runner._wire_adapter_handlers(adapter)
+
+    def reconnect():
+        adapter._voice_clients[1] = SimpleNamespace(is_connected=lambda: True, channel=SimpleNamespace(id=900))
+
+    reconnect()
+    adapter._voice_text_channels[1] = 700
+    generation = adapter.voice_call_generation(1)
+    assert generation is not None
+    adapter._auto_tts_enabled_chats.add("700")
+    adapter.send = AsyncMock(return_value=SendResult(success=True, message_id="sent"))
+    adapter.send_typing = AsyncMock()
+    adapter.play_in_voice_channel = AsyncMock(return_value=True)
+    adapter.send_voice = AsyncMock()
+
+    async def synthesize(text_content, source=None):
+        path = tmp_path / "synthesized.mp3"
+        path.write_bytes(b"test audio")
+        return [str(path)], str(path)
+
+    def synthesize_runner(*, text, output_path):
+        Path(output_path).write_bytes(b"test audio")
+        return json.dumps({"success": True, "file_path": output_path})
+
+    monkeypatch.setattr("tools.tts_tool.text_to_speech_tool", synthesize_runner)
+    adapter._synthesize_auto_tts = synthesize
+    source = adapter.build_source(chat_id="700", chat_type="dm", user_id="42", guild_id="1")
+    runner._voice_mode[runner._voice_key_for_source(source)] = "voice_only"
+    key = runner._session_key_for_source(source)
+    opener = MessageEvent(text="first", source=source, message_id="first")
+    followup = MessageEvent(text="second", source=source, message_id="second")
+    voice_event = opener if case == "text-after-voice" else followup
+    voice_event.message_type = MessageType.VOICE
+    voice_event._voice_call_generation = generation
+
+    wait_for_worker = runner._run_agent_await_turn_worker
+
+    async def queue_while_busy(*args):
+        result = await wait_for_worker(*args)
+        if len(_TwoTurnAgent.calls) == 1:
+            # Stage the classic pending slot while the opener still owns the turn.
+            adapter._pending_messages[key] = followup
+        elif case == "call-ended-after-worker":
+            adapter._voice_clients.clear()
+            adapter._voice_text_channels.clear()
+        return result
+
+    monkeypatch.setattr(runner, "_run_agent_await_turn_worker", queue_while_busy)
+    if case == "stale-after-prepare":
+        refresh = runner._refresh_agent_cache_message_count
+
+        async def reconnect_before_dispatch(*args):
+            await refresh(*args)
+            reconnect()
+
+        monkeypatch.setattr(runner, "_refresh_agent_cache_message_count", reconnect_before_dispatch)
+    elif case == "stale-before-worker":
+        display_settings = runner._run_agent_display_settings
+        loop = asyncio.get_running_loop()
+
+        def reconnect_during_display_settings(source):
+            settings = display_settings(source)
+            if _TwoTurnAgent.calls == ["first"]:
+                loop.call_soon_threadsafe(reconnect)
+            return settings
+
+        monkeypatch.setattr(runner, "_run_agent_display_settings", reconnect_during_display_settings)
+
+    await adapter.handle_message(opener)
+    await asyncio.wait_for(asyncio.gather(*adapter._session_tasks.values()), 10)
+
+    if case.startswith("stale-"):
+        assert _TwoTurnAgent.calls == ["first"]
+        adapter.play_in_voice_channel.assert_not_awaited()
+    else:
+        assert _TwoTurnAgent.calls == ["first", "second"]
+        played = adapter.play_in_voice_channel.await_args
+        if case == "current-voice":
+            assert played is not None and played.kwargs["call_generation"] == generation
+        else:
+            # A typed terminal answer is not auto-TTS just because the opener was spoken.
+            assert played is None
+    adapter.send_voice.assert_not_awaited()
 
 
 @pytest.mark.asyncio

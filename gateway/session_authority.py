@@ -859,6 +859,9 @@ class SessionAuthority:
                 rewrite.on_commit()
             return self._admitted(committed[0], event, row)
         from gateway.session_ingress_media import _lease_scope
+        if (isinstance(getattr(event, '_voice_call_generation', None), str)
+                and self.runner._chained_voice_event_is_stale(event)):
+            raise AuthorityRefusal('stale_generation', field='voice_call')
         if (scope := _lease_scope.get()) is not None:
             scope.write_started = True
         native_write_started.set(True)  # shielded from here: a cancelled caller may still commit
@@ -1579,8 +1582,15 @@ class SessionAuthority:
                     await tracked_write(self, partial(reopen_local_session, self, ref), runner=store.aio.call)
             if first is not None and 'native_text_v1' in first['payload']:
                 from gateway.session_envelope import check_native_route
-                await check_native_route(self.runner, first['payload'], self.physical_target(ref), live.source,
-                                   self.runner._adapter_for_source(live.source))
+                try:
+                    await check_native_route(self.runner, first['payload'], self.physical_target(ref), live.source,
+                                             self.runner._adapter_for_source(live.source))
+                except AuthorityRefusal as exc:
+                    if (exc.reason, exc.field) != ('stale_generation', 'voice_call'):
+                        raise
+                    # This utterance cannot become valid again. Keep its exact id across the
+                    # connector await: the head may already have advanced by cancellation.
+                    return 'stale_voice_binding', first
                 # Cancellation may advance FIFO while the connector is awaited.
                 # Never let the successor inherit this row's fresh verdict.
                 current = await store.aio.admissions.get(admission_id=first['admission_id'])
@@ -1652,7 +1662,8 @@ class SessionAuthority:
 
     async def _refuse_head(self, ref, admission_id, reason):
         """Settle the queued head a preclaim check refused as cancelled: its waiters get *reason* (the
-        ingress notice, the API's refusal) and its successors revalidate on their own merits."""
+        ingress notice, the API's refusal), or no reply if *reason* is None. Its successors
+        revalidate on their own merits."""
         from gateway.session_runtime_workers import tracked_write
         store = authority_persistence(self)
         before = store.admissions.get(admission_id=admission_id)
@@ -1669,9 +1680,10 @@ class SessionAuthority:
             self.cancel_obligations.discard(admission_id)
             return False
         if admission_id in self.cancel_obligations:
-            waiter = self.waiters.pop(admission_id, None)
-            if waiter is not None and not waiter.done():
-                waiter.set_exception(AuthorityRefusal(reason))
+            if reason is not None:
+                waiter = self.waiters.pop(admission_id, None)
+                if waiter is not None and not waiter.done():
+                    waiter.set_exception(AuthorityRefusal(reason))
             self._settle_cancelled(ref, admission_id)
         from gateway.session_ingress_media import release_admission_media
         await asyncio.to_thread(release_admission_media, store, admission_id)
@@ -1719,6 +1731,11 @@ class SessionAuthority:
                     logging.getLogger(__name__).warning('Session %s paused: %s', ref.session_id, _refused_check(exc))
                     self._pause(ref, exc.reason)
                     return None
+                if row == 'stale_voice_binding':
+                    refusing = first['admission_id'], None
+                    await self._refuse_head(ref, *refusing)
+                    refusing = None
+                    continue
             except (CorruptStoreError, StoreReplaced):
                 raise
             except (OSError, sqlite3.OperationalError, *STORE_FAILURES) as exc:

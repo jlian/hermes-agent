@@ -375,6 +375,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # no drafts, edits, native stream or commentary bubbles; the rewrite goes out as one plain
         # final while the typing indicator runs (the agent also withholds every delta).
         held = stream_held()
+        spoken = None if held else getattr(ctx, "spoken_turn", None)
+        foundry = getattr(ctx, 'foundry_update', None)
         # show_reasoning keeps the 💭 block ABOVE the answer by sending them as one message: suppress
         # the final answer's live deltas so the normal combined send fires (reasoning prepended) rather
         # than streaming the answer and trailing the reasoning after it. Interim tool-progress
@@ -414,6 +416,11 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                         ),
                         on_before_finalize=pause_typing_before_finalize,
                         initial_reply_to_id=ctx.event_message_id, run_still_current=ctx._run_still_current,
+                        on_commentary_delivered=((lambda text: foundry('commentary', text))
+                                                 if foundry is not None else
+                                                 (spoken.on_delivered_commentary if spoken is not None else None)),
+                        on_reply_snapshot=((lambda text, boundary: foundry('reply_boundary' if boundary else 'reply_snapshot', text))
+                                           if foundry is not None and consumer_stream_deltas else None),
                     )
                     ctx.stream_consumer_holder[0] = stream_consumer
                     # #105341: a consumer created only for interim commentary (text streaming off)
@@ -444,11 +451,13 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
 
             ctx.seal_streamed_reply = seal_streamed_reply
 
-        if delta_sinks or self._approval_owner is not None:
+        if delta_sinks or self._approval_owner is not None or spoken is not None:
             def stream_delta_cb(text: Optional[str]) -> None:
                 nonlocal segment_has_deltas
                 if not ctx._run_still_current():
                     return
+                if text is None and spoken is not None:
+                    spoken.on_delta(None)  # stock tool-round segment break; no raw deltas here
                 delivered = bool(delta_sinks)
                 if text is not None:
                     delivered = self._publish_execution("message.delta", {"text": text}) or delivered
@@ -641,6 +650,16 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             agent.tool_complete_callback = self.combined_tool_complete_callback
         agent.step_callback = ctx._step_callback_sync if (ctx._hooks_ref.loaded_hooks or self._approval_owner is not None) else None
         agent.stream_delta_callback = stream_delta_cb
+        spoken = None if stream_held() or ctx.mute_notification_reply else getattr(ctx, "spoken_turn", None)
+        from agent.stream_delivery import spoken_wire_attempt
+
+        def on_spoken_delta(text):
+            attempt = spoken_wire_attempt.get()
+            if spoken is not None and attempt is not None and attempt[0] is agent:
+                spoken.on_delta(text, attempt=attempt[1])
+
+        agent.spoken_delta_callback = on_spoken_delta if spoken is not None else None
+        agent.spoken_stream_failure_callback = spoken.on_stream_failure if spoken is not None else None
         agent.interim_assistant_callback = interim_assistant_cb if want_interim_messages else None
         from gateway.run_turn_progress import local_viewer_turn
         agent.status_callback, agent.notice_callback = ctx._status_callback_sync, (
@@ -749,6 +768,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         if not clarify_card_still_wanted(self, entry):
             return withdrawn_result()  # cancelled or reset while the explanation was sending
         result = await self._ctx._status_adapter.send_clarify(**kwargs)
+        relay = getattr(self._ctx, 'foundry_clarify', None)
+        if relay is not None and result.success and self._ctx._run_still_current():
+            relay(entry, kwargs['question'], kwargs['chat_id'], kwargs.get('metadata'))
         if self._approval_owner is not None and result.success:
             authority, session_id, generation = self._approval_owner
             from gateway import local_viewer_events
@@ -915,10 +937,13 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # Check the *class*, not the instance — MagicMock auto-creates attributes in tests.
         if _renders_exec_approval_buttons(type(adapter)):
             try:
+                metadata = ctx._status_thread_metadata
+                if not background and (call_event := getattr(ctx, 'foundry_call_event', None)) is not None:
+                    metadata = {**(metadata or {}), '_foundry_call_event': call_event}
                 fut = self._schedule(
                     adapter.send_exec_approval(
                         chat_id=ctx._status_chat_id, command=cmd, session_key=ctx.session_key or "",
-                        description=desc, metadata=ctx._status_thread_metadata,
+                        description=desc, metadata=metadata,
                         request_id=approval_data.get("request_id"), **flags,
                     ),
                     "send_exec_approval scheduling error",

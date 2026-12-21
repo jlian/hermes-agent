@@ -39,7 +39,7 @@ def note_packet_speaker(receiver: Any, ssrc: int, packet_uid: int) -> None:
     arrival-time decision, into the buffer's record: the first packet sets it, any later packet
     with a different decision sets it to 0 for the rest of the buffer. A drain without a
     SPEAKING mapping attributes the buffer only to a non-zero record: the user every packet named."""
-    if ssrc in receiver._ssrc_to_user:
+    if not receiver.chained_input and ssrc in receiver._ssrc_to_user:
         return
     if not receiver._buffers[ssrc]:
         receiver._capture_speaker[ssrc] = packet_uid

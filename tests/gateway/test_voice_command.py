@@ -494,8 +494,10 @@ class TestVoiceChannelCommands:
         result = await runner._handle_voice_channel_join(event)
         assert "General" in result
         assert runner._voice_mode["discord:123"] == "all"
-        assert mock_adapter._voice_sources[111]["chat_id"] == "123"
-        assert mock_adapter._voice_sources[111]["chat_type"] == "group"
+        mock_adapter.join_voice_channel.assert_awaited_once()
+        call = mock_adapter.join_voice_channel.await_args
+        assert call and call.kwargs["text_channel_id"] == 123
+        assert call.kwargs["source"]["chat_type"] == "group"
 
     @pytest.mark.asyncio
     async def test_join_announces_active_voice_pipeline(self, runner):
@@ -519,6 +521,127 @@ class TestVoiceChannelCommands:
         mock_adapter.voice_realtime_session = MagicMock(return_value=None)
         result = await runner._handle_voice_channel_join(event)
         assert "classic transcription" in result
+
+    @pytest.mark.asyncio
+    async def test_foundry_slash_dispatch_is_opt_in(self, runner):
+        adapter = AsyncMock()
+        channel = MagicMock(name="private channel")
+        channel.name = "Private"
+        adapter.get_user_voice_channel = AsyncMock(return_value=channel)
+        adapter.join_voice_channel = AsyncMock(return_value=True)
+        from gateway.config import Platform
+
+        event = self._make_discord_event("/voice foundry")
+        event.source.platform = Platform.DISCORD
+        runner.adapters[event.source.platform] = adapter
+        result = await runner._handle_voice_command(event)
+        assert "recent text from this chat go through Azure" in result
+        call = adapter.join_voice_channel.await_args
+        assert call and call.kwargs["foundry_spike"] is True
+        assert runner._voice_mode["discord:123"] == "voice_only"
+
+    @pytest.mark.asyncio
+    async def test_foundry_consult_uses_bound_thread_and_returns_only_to_live_call(self, runner, monkeypatch, tmp_path):
+        from dataclasses import replace
+        from gateway.config import GatewayConfig, Platform
+        from gateway.session import SessionStore
+        from gateway.session_authority import AuthorityRefusal
+        from gateway.session_envelope import prepare_native, restore_native
+
+        runner.config = GatewayConfig()
+        runner.session_store = SessionStore(tmp_path / 'sessions', runner.config)
+        source = SessionSource(platform=Platform.DISCORD, chat_type="thread", chat_id="123",
+                               thread_id="123", guild_id="111", user_id="42")
+        adapter = _unbound_voice_adapter()
+        adapter._voice_sources[111] = source.to_dict()
+        adapter._owner_profile = None
+        adapter._guild_channel_labels = MagicMock(return_value=None)
+        adapter._refresh_live_gates = MagicMock()
+        adapter._resolve_channel_prompt = MagicMock(return_value=None)
+        adapter._resolve_channel_skills = MagicMock(return_value=None)
+        adapter.voice_call_generation = MagicMock(return_value="one-call")
+        adapter._streaming_tts_turn_completed = MagicMock(return_value=False)
+        bridge = SimpleNamespace(complete_turn=MagicMock(), recent_voice_context=MagicMock(return_value='Caller: Blue bicycle.'))
+        adapter._voice_receivers = {111: SimpleNamespace(_foundry_input=bridge)}
+        runner.adapters[Platform.DISCORD] = adapter
+        monkeypatch.setattr(runner, "_delivery_adapter_for", lambda _: adapter)
+        monkeypatch.setattr(runner, "_send_voice_reply", AsyncMock())
+        await runner._handle_voice_channel_input(111, 42, "What did we decide?", adapter=adapter,
+                                                 consult=True, call_generation="one-call")
+        assert adapter.handle_message.await_count == 1
+        event = adapter.handle_message.await_args.args[0]
+        bridge.recent_voice_context.assert_called_once_with(42, 'one-call', 'What did we decide?')
+        assert runner._session_key_for_source(event.source) == runner._session_key_for_source(source)
+        assert event.voice_text_mirror and not event.allow_gateway_control
+        payload = await prepare_native(runner, event)
+        assert payload['native_text_v1']['route'] == runner._session_key_for_source(source)
+        for change in ({'voice_consult': False}, {'allow_gateway_control': True}):
+            with pytest.raises(AuthorityRefusal) as refusal:
+                await prepare_native(runner, replace(event, **change))
+            assert refusal.value.field == '_voice_call_generation'
+        event = restore_native(payload, runner)
+        assert event.raw_message is None and event.voice_consult and not event.allow_gateway_control
+        assert event.channel_context == 'Caller: Blue bicycle.' and event.text == 'What did we decide?'
+        ctx = SimpleNamespace(voice_turn=False, voice_consult_turn=False, voice_consult_silent=False)
+        runner._voice_consult_mark_turn(ctx, event.message_type, call_event=event)
+        assert ctx.voice_turn and ctx.voice_consult_turn and not ctx.voice_consult_silent
+        typed = SimpleNamespace(voice_turn=False, voice_consult_turn=False)
+        runner._voice_consult_mark_turn(typed, event.message_type)
+        assert not typed.voice_turn and not typed.voice_consult_turn
+        agent = SimpleNamespace(steer=MagicMock(return_value=True))
+        active = SimpleNamespace(agent=agent, running_event=lambda: event)
+        monkeypatch.setattr(runner, '_peek_session_state', lambda _: SimpleNamespace(turn=active))
+        correction = 'Actually, give me the short version.'
+        assert runner._steer_foundry_turn(111, 42, 'one-call', event.text, correction, adapter=adapter)
+        assert correction in agent.steer.call_args.args[0]
+        for change in ({'voice_consult': False}, {'allow_gateway_control': True},
+                       {'_voice_call_generation': 'old-call'}, {'text': 'A different request'}):
+            active.running_event = lambda: replace(event, **change)
+            assert not runner._steer_foundry_turn(111, 42, 'one-call', event.text, correction, adapter=adapter)
+        assert agent.steer.call_count == 1
+        response = "We decided to keep Discord."
+
+        async def finish():
+            return await runner._hmwa_deliver_turn_response(
+                event, event.source, SimpleNamespace(session_id="test"), "test", 1, {}, [], response, "", False,
+            )
+
+        assert await finish() == response
+        bridge.complete_turn.assert_called_once_with(42, "one-call", event.text, response, interrupted=False)
+        # The standard busy redirect folds a second literal voice consult into the first
+        # agent turn. Delivery still has the opener but must identify the replacement.
+        bridge.complete_turn.reset_mock()
+        agent.redirect = MagicMock(return_value=True)
+        key = runner._session_key_for_source(event.source)
+        turn = runner._session_state(key).turn
+        turn.agent, turn.event = agent, event
+        replacement = replace(event, text='What model is this?')
+        assert runner._redirect_active_turn(agent, replacement.text, key, replacement)
+        assert await finish() == response
+        bridge.complete_turn.assert_called_once_with(42, "one-call", replacement.text, response, interrupted=False)
+        adapter.voice_call_generation.return_value = "replacement-call"
+        assert await finish() == response
+        assert bridge.complete_turn.call_count == 1
+        runner._send_voice_reply.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("command,chat_id,platform_name,expected", [
+        ("join", "1578285226860351558", "DISCORD", True),
+        ("join", "123", "DISCORD", True),
+        ("channel", "123", "DISCORD", True),
+        ("join", "123", "TELEGRAM", False),
+    ])
+    async def test_regular_join_routes_foundry_on_discord_only(
+        self, runner, monkeypatch, command, chat_id, platform_name, expected,
+    ):
+        from gateway.config import Platform
+
+        event = self._make_discord_event(f"/voice {command}", chat_id=chat_id)
+        event.source.platform = getattr(Platform, platform_name)
+        join = AsyncMock(return_value="joined")
+        monkeypatch.setattr(runner, "_handle_voice_channel_join", join)
+        assert await runner._handle_voice_command(event) == "joined"
+        join.assert_awaited_once_with(event, **({"foundry_spike": True} if expected else {}))
 
 
     @pytest.mark.asyncio
@@ -750,6 +873,8 @@ class TestDiscordVoiceChannelMethods:
         adapter.config = config
         adapter._client = MagicMock()
         adapter._voice_clients = {}
+        adapter._voice_call_generations = {}
+        adapter._voice_moving = set()
         adapter._voice_locks = {}
         adapter._voice_text_channels = {}
         adapter._voice_sources = {}
@@ -763,14 +888,15 @@ class TestDiscordVoiceChannelMethods:
 
 
     @pytest.mark.asyncio
-    async def test_leave_voice_channel_processes_pending_audio_before_disconnect(self):
-        """Recent speech is transcribed before the voice connection is torn down."""
+    async def test_leave_voice_channel_revokes_call_before_disconnect(self):
+        """Neither buffered speech nor an in-flight reply survives leave."""
         adapter = self._make_adapter()
         events = []
         mock_vc = MagicMock()
         mock_vc.is_connected.return_value = True
 
         async def disconnect():
+            assert adapter.voice_call_generation(111) is None
             events.append("disconnect")
 
         mock_vc.disconnect = disconnect
@@ -790,8 +916,7 @@ class TestDiscordVoiceChannelMethods:
 
         await adapter.leave_voice_channel(111)
 
-        assert events == ["flush", "stop", "process", "disconnect"]
-        adapter._is_allowed_user.assert_called_once_with("42", guild=adapter._client.get_guild(111), is_dm=False)
+        assert events == ["stop", "disconnect"]
 
 
     @pytest.mark.asyncio
@@ -896,6 +1021,8 @@ class TestDiscordVoiceChannelMethods:
         callback = AsyncMock()
         adapter._voice_input_callback = callback
         adapter._allowed_user_ids = set()
+        adapter._voice_clients[111] = SimpleNamespace(is_connected=lambda: True)
+        generation = adapter.voice_call_generation(111)
 
         pcm_data = b"\x00" * 96000
 
@@ -903,9 +1030,9 @@ class TestDiscordVoiceChannelMethods:
              patch("speech.transcription.transcriber.transcribe_audio",
                    return_value={"success": True, "transcript": "Hello"}), \
              patch("speech.voice_mode_transcript.is_whisper_hallucination", return_value=False):
-            await adapter._process_voice_input(111, 42, pcm_data, None)
+            await adapter._process_voice_input(111, 42, pcm_data, generation)
 
-        callback.assert_called_once_with(guild_id=111, user_id=42, transcript="Hello")
+        callback.assert_awaited_once_with(guild_id=111, user_id=42, transcript="Hello", call_generation=generation)
 
 
 # =====================================================================
@@ -1147,6 +1274,7 @@ class TestVoiceTimeoutCleansRunnerState:
     async def test_timeout_calls_disconnect_callback(self, adapter):
         """_voice_timeout_handler calls _on_voice_disconnect with chat_id."""
         callback_calls = []
+        adapter._voice_call_generations = {}
         adapter._on_voice_disconnect = lambda chat_id: callback_calls.append(chat_id)
 
         # Set up state as if we're in a voice channel
@@ -1203,6 +1331,8 @@ class TestPlaybackTimeout:
         """When done event is never set, playback times out gracefully."""
         from plugins.platforms.discord.adapter import DiscordAdapter
         adapter = self._make_discord_adapter()
+        adapter._voice_call_generations = {}
+        adapter._voice_moving = set()
 
         mock_vc = MagicMock()
         mock_vc.is_connected.return_value = True
@@ -1220,7 +1350,7 @@ class TestPlaybackTimeout:
             with patch("discord.FFmpegPCMAudio"), \
                  patch("discord.PCMVolumeTransformer", side_effect=lambda s, **kw: s):
                 result = await adapter.play_in_voice_channel(111, "/tmp/test.mp3")
-            assert result is True
+            assert result is False
             # vc.stop() should have been called due to timeout
             mock_vc.stop.assert_called()
         finally:

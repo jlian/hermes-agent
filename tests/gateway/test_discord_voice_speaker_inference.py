@@ -185,6 +185,49 @@ def _enable_dave(receiver, monkeypatch):
     receiver.refresh_credentials("test")
 
 
+def test_continuous_discord_utterance_is_bounded_before_silence():
+    receiver = _receiver([_member(BOT_ID, bot=True), _member(42)])
+    receiver.map_ssrc(100, 42)
+    packet = struct.pack(">BBHII", 0x80, 0x78, 1, 960, 100) + bytes(24)
+    frame = b"\x01\x00" * 960 * 2
+    receiver._decoders[100] = MagicMock()
+    receiver._decoders[100].decode.return_value = frame
+    for _ in range(1700):
+        receiver._on_packet(packet)
+    receiver._last_packet_time[100] -= 3
+    [(speaker, pcm)] = receiver.check_silence()
+    assert speaker == 42
+    assert 0 < len(pcm) <= 30 * 48000 * 2 * 2
+    assert len(pcm) % 4 == 0
+
+    for _ in range(30):
+        receiver._on_packet(packet)
+    receiver._last_packet_time[100] -= 3
+    assert receiver.check_silence() == [(42, frame * 30)]
+
+
+def test_discard_does_not_relabel_a_packet_already_decoding():
+    receiver = _receiver([_member(BOT_ID, bot=True), _member(42)])
+    receiver.map_ssrc(100, 42)
+
+    def decode(_):
+        receiver.discard_pending()
+        return bytes(192000)
+
+    receiver._decoders[100] = MagicMock()
+    receiver._decoders[100].decode.side_effect = decode
+    receiver._on_packet(struct.pack(">BBHII", 0x80, 0x78, 1, 960, 100) + bytes(24))
+    assert receiver.flush_pending() == []
+
+
+def test_new_voice_socket_does_not_relabel_buffered_utterance():
+    receiver = _receiver([_member(BOT_ID, bot=True), _member(42)])
+    receiver.map_ssrc(100, 42)
+    _capture(receiver, 100)
+    receiver._vc._connection.ws = object()
+    assert receiver.check_silence() == []
+
+
 @pytest.mark.parametrize("drain", ["check_silence", "flush_pending"])
 @pytest.mark.parametrize("dave_from_start", [True, False], ids=["roster-ambiguous", "other-speaker"])
 def test_packet_time_inference_does_not_claim_audio_already_pending(monkeypatch, drain, dave_from_start):

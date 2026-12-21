@@ -74,6 +74,9 @@ class TurnContext:
     # bound channel unless ``voice.grok_live.discord_text_mirror`` is on.
     voice_consult_turn: bool = False
     voice_consult_silent: bool = False
+    foundry_update: Callable[[str, str], None] | None = None
+    foundry_clarify: Callable[..., None] | None = None
+    foundry_call_event: Any = None
     enabled_toolsets: Any = None
     disabled_toolsets: Any = None
     log_mode_enabled: bool = False
@@ -87,6 +90,7 @@ class TurnContext:
     tools_holder: list = field(default_factory=lambda: [None])
     stream_consumer_holder: list = field(default_factory=lambda: [None])
     streaming_tts_consumer_holder: list = field(default_factory=lambda: [None])
+    spoken_turn: Any = None  # opt-in Discord chained playout, distinct from generic streaming TTS
     # voice-ack wiring
     _voice_ack_fired: list = field(default_factory=lambda: [False])
     _voice_ack_guild: list = field(default_factory=lambda: [None])

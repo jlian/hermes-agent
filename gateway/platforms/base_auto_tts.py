@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import tempfile
 from pathlib import Path
 from typing import Optional
 
@@ -39,6 +40,26 @@ def _synthesize(adapter, text: str, output_path: str) -> tuple[list[str], Option
     raw_tts_paths = tts_data.get("file_paths") or [tts_data.get("file_path")]
     paths = [str(path) for path in raw_tts_paths if path and Path(path).exists()]
     return paths, None if paths else "the speech engine wrote no audio file"
+
+
+async def synthesize_committed_pcm(adapter, text, source, decode) -> bytes:
+    """Reuse auto-TTS with a WAV request. The worker owns files even if its waiter is cancelled."""
+    def worker():
+        from tools.tts_tool import check_tts_requirements
+
+        if not check_tts_requirements():
+            raise RuntimeError("no text-to-speech provider is available")
+        with tempfile.TemporaryDirectory(prefix="hermes-committed-tts-") as work:
+            paths, error = _synthesize(adapter, text, str(Path(work) / "segment.wav"))
+            if error:
+                raise RuntimeError(error)
+            decoded = [decode(path) for path in paths]
+            if not all(decoded):
+                raise RuntimeError("the speech engine returned undecodable audio")
+            return b"".join(decoded)
+
+    async with _profile_scope(adapter, source):
+        return await asyncio.to_thread(worker)
 
 
 async def _attempt(adapter, text_content: str, output_path_for) -> tuple[list[str], Optional[str], Optional[str]]:

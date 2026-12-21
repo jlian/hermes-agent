@@ -145,6 +145,10 @@ from gateway.run_turn_hygiene import GatewayTurnHygieneMixin
 from gateway.run_turn_persistence import GatewayTurnPersistenceMixin
 
 
+class _VoiceCallEnded(Exception):
+    """The chained input's call ended before model dispatch; no turn was started."""
+
+
 class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayTurnHygieneMixin, GatewayTurnPersistenceMixin):
     """Agent-turn execution for GatewayRunner (see module docstring)."""
 
@@ -183,6 +187,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         history, message_text = prepared.history, prepared.message_text
 
         try:
+            if self._chained_voice_event_is_stale(event):
+                return None
             # Capture the launch session id so post-run compression publication is identity-guarded
             # (a /new may move session_entry.session_id while the old run is still unwinding).
             _run_start_session_id = session_entry.session_id
@@ -207,6 +213,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     **reply_expected_metadata(event.reply_expected), **diagnostic_metadata(event)},
                 message_type=event.message_type,
                 scheduled_heartbeat=bool(getattr(event, "_heartbeat_session_id", None)),
+                **({"voice_call_event": event} if isinstance(getattr(event, "_voice_call_generation", None), str) else {}),
             )
             _turn_seconds = time.monotonic() - _turn_started_monotonic
 
@@ -216,6 +223,11 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 _terminal_inbound = agent_result.get("queued_terminal_inbound_id")
                 if _terminal_inbound:
                     event.ledger_message_id = str(_terminal_inbound)
+                terminal_event = agent_result.get("queued_terminal_discord_event")
+                if isinstance(terminal_event, MessageEvent) and (
+                    event._voice_call_generation is not None or terminal_event._voice_call_generation is not None
+                ):
+                    event._queued_voice_reply_event = terminal_event
                 if "queued_terminal_reply_private" in agent_result:
                     event._reply_private = agent_result["queued_terminal_reply_private"]
                 if "queued_terminal_notification_category" in agent_result:
@@ -269,6 +281,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 agent_result, agent_messages, response, _footer_line, _intentional_silence,
             )
 
+        except _VoiceCallEnded:
+            return None
         except Exception as e:
             return await self._hmwa_agent_error_reply(e, event, source, session_entry, session_key, prepared)
         finally:
@@ -909,7 +923,12 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         from gateway.run_turn_runner import TurnRunner
         # Discord voice "verbal ack" on the FIRST tool call (discord.voice_fx.enabled): resolve the
         # guild whose voice connection is bound to this text channel (mirrors DiscordAdapter.play_tts).
-        _voice_ack_guild: list[Optional[int]] = [self._voice_ack_guild_for(source)]
+        # Chained calls never use the independent verbal ack (including opt-in narration).
+        state = self._peek_session_state(session_key) if session_key and source.platform == Platform.DISCORD else None
+        chained_call = state is not None and isinstance(
+            getattr(state.turn.running_event(), "_voice_call_generation", None), str,
+        )
+        _voice_ack_guild: list[Optional[int]] = [None if chained_call else self._voice_ack_guild_for(source)]
 
         # Auto-cleanup of temporary progress bubbles needs a real ``delete_message`` (getattr on the
         # adapter type, so a fake adapter without it means "can't delete", not a crash).
@@ -1055,6 +1074,14 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             with suppress(Exception):
                 for handler in tool_logger.handlers:
                     handler.flush()
+
+    @staticmethod
+    async def _finish_discord_spoken_turn(spoken, result, stream_task) -> None:
+        # The model can finish while a commentary send is still in flight.
+        # Close the speech queue only after the consumer has handled that ack.
+        if stream_task is not None:
+            await GatewayTurnMixin._await_stream_task(stream_task)
+        await spoken.finish(result)
 
     @staticmethod
     async def _await_stream_task(stream_task) -> None:
@@ -1430,7 +1457,11 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             # /queue overflow: promote the next queued event into the consumed "next-up" slot so the
             # recursive drain sees it (keeps FIFO order; a mid-chain /queue can't jump the queue).
             pending_event = self._promote_queued_event(session_key, adapter, pending_event)
-            if result.get("interrupted") and not pending_event and result.get("interrupt_message"):
+            dropped_voice = False
+            while pending_event is not None and self._chained_voice_event_is_stale(pending_event):
+                dropped_voice = True
+                pending_event = self._promote_queued_event(session_key, adapter, _dequeue_pending_event(adapter, session_key))
+            if result.get("interrupted") and not pending_event and not dropped_voice and result.get("interrupt_message"):
                 interrupt_message = result.get("interrupt_message")
                 if _is_control_interrupt_message(interrupt_message):
                     logger.info(
@@ -1583,6 +1614,9 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             register_bubble_cleanup(response, turn_ctx)
             await self._run_agent_deliver_first_response(turn_ctx, adapter, response, result, stream_task)
 
+        if pending_event is not None and self._chained_voice_event_is_stale(pending_event):
+            return result
+
         updated_history = result.get("messages", history)
         next_source, next_message, next_session_key = source, pending, session_key
         # message_type is carried into the recursive call so queued voice turns can stream TTS.
@@ -1663,6 +1697,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             # the coherence guard (#45966) won't mistake our own writes for another process's
             # and rebuild the cached agent, losing the prompt prefix (#46237).
             await self._refresh_agent_cache_message_count(session_key, session_id)
+            # Preparing the text, updating the marker and firing the processing hook all yield.
+            # Fence the actual event again at dispatch, not the opener or its text channel.
+            if self._chained_voice_event_is_stale(_turn_event):
+                raise _VoiceCallEnded
             # The follow-up is its own sender's turn: approvals it raises name that sender, not the opener.
             with self._follow_up_turn_scope(session_key, source, _turn_event, pending, private=_private):
                 # A late /steer shares the admission. The first reply can keep streaming after
@@ -1679,7 +1717,13 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     reply_expected=next_reply_expected, persist_user_display_metadata={
                         **display_metadata_for_event(pending_event),
                         **reply_expected_metadata(next_reply_expected), **diagnostic_metadata(pending_event)} or None,
+                    **({"voice_call_event": _turn_event}
+                       if isinstance(getattr(_turn_event, "_voice_call_generation", None), str) else {}),
                 )
+        except _VoiceCallEnded:
+            await _run_followup_processing_hook(
+                _hook_adapter, _turn_event, "on_processing_complete", ProcessingOutcome.CANCELLED)
+            return result
         except asyncio.CancelledError:
             await _run_followup_processing_hook(
                 _hook_adapter, _turn_event, "on_processing_complete", _followup_cancel_outcome(_hook_adapter))
@@ -1708,6 +1752,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     (pending_event.metadata or {}).get("notification_category", "result")
                     if pending_event is not None and pending_event.internal else "result"),
             }
+            if next_source.platform == Platform.DISCORD:
+                merged["queued_terminal_discord_event"] = _turn_event
         return merged
 
     async def _run_agent_cleanup_turn_tasks(
@@ -1957,6 +2003,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         reply_expected: Optional[bool] = None,
         scheduled_heartbeat: bool = False,
         title_user_message: Optional[str] = None,
+        voice_call_event: Optional[MessageEvent] = None,
     ) -> dict[str, Any]:
         """Run the agent; returns the full run_conversation result dict.
 
@@ -1978,6 +2025,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         from run_agent import AIAgent
 
         disp = await asyncio.to_thread(self._run_agent_display_settings, source)  # auth lock + config I/O; scope rides the copied context
+        if voice_call_event is not None and self._chained_voice_event_is_stale(voice_call_event):
+            raise _VoiceCallEnded  # last suspend point before the model worker starts
         if scheduled_heartbeat:
             # A heartbeat is proactive work: tool chrome, drafts, thinking and periodic
             # liveness notices would create a user-visible ping before its final result is known.
@@ -2004,13 +2053,26 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         _status_thread_metadata = self._run_agent_bind_turn_wiring(
             turn_ctx, turn_runner, source, event_message_id, disp._native_slack_task_cards,
         )
-        self._voice_consult_mark_turn(turn_ctx, message_type)  # ty: ignore[missing-attribute]
+        self._voice_consult_mark_turn(turn_ctx, message_type, call_event=voice_call_event)  # ty: ignore[missing-attribute]
         # No streaming TTS for a muted diagnostic wake (ours), a scheduled heartbeat, or a Grok
         # Voice hand-off (the voice speaks for it; raw output would talk over it).
         if not (scheduled_heartbeat or turn_ctx.mute_notification_reply or turn_ctx.voice_consult_turn):
-            self._run_agent_start_streaming_tts(  # ty: ignore[missing-attribute]
-                source, message_type, _status_thread_metadata, turn_ctx.streaming_tts_consumer_holder,
-            )
+            if voice_call_event is not None:
+                adapter = self._delivery_adapter_for(source)
+                start_spoken = getattr(type(adapter), "start_spoken_turn", None)
+                if callable(start_spoken) and self._reply_will_be_spoken(source, message_type):
+                    def spoken_current():
+                        return (turn_ctx._run_still_current() and self._delivery_adapter_for(source) is adapter
+                                and not adapter.has_pending_interrupt(session_key)
+                                and self._reply_will_be_spoken(source, message_type))
+
+                    turn_ctx.spoken_turn = start_spoken(adapter, voice_call_event, spoken_current)
+                logger.info("Discord voice speech admission: session=%s queue=%s",
+                            turn_ctx.session_id, turn_ctx.spoken_turn is not None)
+            if turn_ctx.spoken_turn is None:
+                self._run_agent_start_streaming_tts(  # ty: ignore[missing-attribute]
+                    source, message_type, _status_thread_metadata, turn_ctx.streaming_tts_consumer_holder,
+                )
 
         # Progress sender drains BOTH tool-progress lines and thinking bubbles (needs_progress_queue).
         spawn = asyncio.create_task
@@ -2040,6 +2102,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             # Interrupted OR queued message (/queue)?
             result = turn_ctx.result_holder[0]
             adapter = self._delivery_adapter_for(source)
+            if turn_ctx.spoken_turn is not None:
+                await self._finish_discord_spoken_turn(turn_ctx.spoken_turn, result, stream_task)
             await self._run_agent_finalize_streaming_tts(turn_ctx, adapter)
             pending_event, pending = await self._run_agent_drain_pending(
                 result, adapter, source, session_key, run_generation=turn_ctx.run_generation)
@@ -2049,6 +2113,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                     turn_ctx, adapter, pending, pending_event, response, result, stream_task,
                 )
         finally:
+            if turn_ctx.spoken_turn is not None:
+                await turn_ctx.spoken_turn.close()
             await self._run_agent_cleanup_turn_tasks(
                 turn_ctx, progress_task=progress_task, log_task=log_task, interrupt_monitor=interrupt_monitor,
                 _notify_task=_notify_task, tracking_task=tracking_task, stream_task=stream_task,

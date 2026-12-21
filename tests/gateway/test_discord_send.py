@@ -723,6 +723,27 @@ async def test_notifications_important_silences_interim_and_notifies_final(monke
 
 
 @pytest.mark.asyncio
+async def test_discord_streaming_notifies_only_at_actual_final(monkeypatch, tmp_path):
+    from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
+
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    adapter = DiscordAdapter(PlatformConfig(enabled=True, token='***', extra={'notifications': 'important'}))
+    send = AsyncMock(side_effect=[SimpleNamespace(id=n) for n in (101, 102, 103)])
+    preview = SimpleNamespace(edit=AsyncMock(), delete=AsyncMock())
+    channel = SimpleNamespace(id=555, send=send, get_partial_message=lambda _: preview)
+    adapter._client = SimpleNamespace(get_channel=lambda _: channel)
+    preamble = GatewayStreamConsumer(adapter=adapter, chat_id='555', config=StreamConsumerConfig())
+    assert await preamble._send_or_edit('Checking uptime now.', finalize=True, is_turn_final=False)
+    answer = GatewayStreamConsumer(adapter=adapter, chat_id='555', config=StreamConsumerConfig())
+    text = 'Uptime is about three days.'
+    assert await answer._send_or_edit(text)
+    assert await answer._finalize_edit(text)
+    assert [c.kwargs.get('silent', False) for c in send.await_args_list] == [True, True, False]
+    assert answer.final_content_delivered and answer.message_id == '103'
+    preview.delete.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_notifications_important_applies_to_forum_starter_and_continuations(monkeypatch, tmp_path):
     import discord
 

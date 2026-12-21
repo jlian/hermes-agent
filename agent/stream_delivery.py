@@ -6,6 +6,7 @@ Extracted from ``run_agent.py``; every method resolves through ``AIAgent``'s MRO
 import logging
 import re
 import threading
+from contextvars import ContextVar
 from typing import Any, Dict, List
 
 from agent.memory_context import fence_recalled_context
@@ -20,6 +21,10 @@ ECHOED_FRAMES = (_HANDOFF_MARKER_PREFIX, _MERGED_PRIOR_CONTEXT_HEADER)
 
 # Same logger name as the origin module so log records / caplog filters are unchanged.
 logger = logging.getLogger("run_agent")
+
+# Only the verified Chat Completions wire sets this, around one real visible
+# model delta. Generic display/replay/Responses callbacks carry no ownership.
+spoken_wire_attempt = ContextVar("spoken_wire_attempt", default=None)
 
 
 def withhold_held_row(agent: Any, assistant_msg: dict[str, Any]) -> dict[str, Any]:
@@ -159,6 +164,9 @@ class StreamDeliveryMixin:
         Nothing leaves while a ``hold_stream`` plugin holds this turn's reply (``_hold_stream``)."""
         if getattr(self, "_hold_stream", False) or getattr(self, "_hold_silence_reply", False) is True:
             return False
+        # Narration receives only the scrubbed assistant lane. It must not claim
+        # text delivery or receive the raw, suppressed transport delta path.
+        self._call_quietly(getattr(self, "spoken_delta_callback", None), text)
         results = [self._call_quietly(cb, text) for cb in (self.stream_delta_callback, self._stream_callback)]
         return any(results)
 
@@ -436,6 +444,8 @@ class StreamDeliveryMixin:
         self._enqueue_stream_hook("on_stream_start")
 
     def _emit_stream_end(self, *, final_text: str, finished: bool, error: str | None) -> None:
+        if not finished and not self._stream_writer_superseded():
+            self._call_quietly(getattr(self, "spoken_stream_failure_callback", None))
         self._enqueue_stream_hook("on_stream_end", final_text=final_text, finished=finished, error=error)
 
     def _fire_stream_delta(self, text: str) -> None:

@@ -25,6 +25,36 @@ def _capture_channel(adapter):
 
 
 @pytest.mark.asyncio
+async def test_voice_code_comes_from_the_delivered_card_and_keeps_native_authority(monkeypatch):
+    from approval import gate
+    from approval.gateway_wait import _ApprovalEntry
+    from gateway.config import Platform
+    from gateway.platforms.event import MessageEvent
+    from gateway.session import SessionSource
+
+    adapter = DiscordAdapter(PlatformConfig(enabled=True, token='***'))
+    sent = _capture_channel(adapter)
+    cards = []
+    bridge = SimpleNamespace(queue_approval=lambda generation, request, card: cards.append((generation, request, card)))
+    monkeypatch.setattr(adapter, '_foundry_bridge_for_event', lambda event: bridge)
+    monkeypatch.setattr(adapter, '_is_sender_authorized', lambda *args, **kwargs: True)
+    source = SessionSource(platform=Platform.DISCORD, chat_id='555', user_id='42', chat_type='thread', thread_id='555')
+    event = MessageEvent(text='Check the fixture', source=source, voice_consult=True,
+                         allow_gateway_control=False, _voice_call_generation='call-1')
+    entry = _ApprovalEntry({'request_id': 'request-1', 'command': 'printf fixture'})
+    entry.authority = {'requester': '42', 'approvers': ['42']}
+    monkeypatch.setitem(gate._gateway_queues, 'voice-test', [entry])
+    result = await adapter.send_exec_approval(chat_id='555', command='printf fixture', session_key='voice-test',
+                                             request_id='request-1', metadata={'_foundry_call_event': event})
+    assert result.success and len(cards) == 1
+    generation, request, card = cards[0]
+    assert (generation, request) == ('call-1', 'Check the fixture')
+    assert card.code in sent['embed'].footer.text and card.code not in sent['content']
+    assert not card.answer('yes') and not entry.event.is_set()
+    assert card.answer(f'approve once {card.code}') and entry.result == 'once'
+
+
+@pytest.mark.asyncio
 async def test_exec_approval_prompt_uses_visible_content_with_command_and_reason():
     adapter = DiscordAdapter(PlatformConfig(enabled=True, token="***"))
     sent = _capture_channel(adapter)

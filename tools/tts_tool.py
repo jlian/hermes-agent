@@ -511,11 +511,19 @@ def text_to_speech_tool(
         return _find_voices(find_voices)
     if not text or not text.strip():
         return tool_error("Text is required", success=False)
-    try:  # shared cleaner: markdown, emoji, think blocks, verifier footer, units, newlines
-        from speech.synthesis.text_normalize import prepare_spoken_text
-        text = prepare_spoken_text(text, max_chars=None)
-    except Exception:
-        text = text.strip()
+    from speech.synthesis.text_normalize import PreparedSpeechText, prepare_spoken_text
+    fenced_egress = isinstance(text, PreparedSpeechText)
+    if fenced_egress:
+        from gateway.stream_consumer_redact import redact_to_fixpoint
+
+        # Re-check under the synthesis worker's profile scope. Never run another
+        # cleanup after this: entity decoding, for example, can create a secret.
+        text = redact_to_fixpoint(" ".join(text.split()))
+    else:
+        try:  # shared cleaner: markdown, emoji, think blocks, verifier footer, units, newlines
+            text = prepare_spoken_text(text, max_chars=None)
+        except Exception:
+            text = text.strip()
     if not text:
         return tool_error("Text is empty after TTS cleanup", success=False)
     tts_config, provider = _apply_call_overrides(_load_tts_config(), speed)
@@ -525,6 +533,10 @@ def text_to_speech_tool(
     command_provider_config = _resolve_command_provider_config(provider, tts_config)
     max_len = _resolve_max_text_length(provider, tts_config)
     chunks = _split_text_for_tts(text, max_len)
+    if fenced_egress:
+        # A split can change regex anchors; the whole script was already
+        # checked above, before any request boundary could separate a value.
+        chunks = [redact_to_fixpoint(chunk) for chunk in chunks]
     if not chunks:
         return tool_error("Text is required", success=False)
     if len(chunks) > 1:

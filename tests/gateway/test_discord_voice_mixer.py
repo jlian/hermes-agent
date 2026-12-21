@@ -36,6 +36,31 @@ import voice_mixer as vm
 
 class TestVoiceMixerCore:
 
+    def test_talkover_invalidates_pulled_frame_and_discards_only_on_confirmation(self):
+        mx = vm.VoiceMixer()
+        child = vm.CommittedSpeechChild(gain=1)
+        assert mx.reserve_speech_stream(child, lambda: True)
+        child.feed(b'\x00\x20' * (vm.FRAME_SIZE * 3 // 2))
+        first = mx.read()
+        first.on_send()
+        pulled = mx.read()
+        assert pulled.fence.current()
+        assert mx.hold_reserved_speech(child)
+        assert not pulled.fence.current()
+        assert mx.read() == vm.SILENCE_FRAME
+        assert child.buffered_bytes == vm.FRAME_SIZE
+        assert mx.release_reserved_speech(child)
+        resumed = mx.read()
+        assert resumed.fence.current()
+        child.feed(b'\x00\x20' * (vm.FRAME_SIZE * 2 // 2))
+        assert mx.hold_reserved_speech(child)
+        assert not resumed.fence.current()
+        assert mx.cut_reserved_speech(child) == (1, 2 * vm.FRAME_SIZE)
+        assert mx.release_reserved_speech(child)
+        assert mx.read() == vm.SILENCE_FRAME
+        child.feed(b'\x00\x40' * (vm.FRAME_SIZE // 2))
+        assert mx.read().strip(b'\0')
+
     def test_empty_mixer_returns_silence_frames(self):
         mx = vm.VoiceMixer()
         for _ in range(5):
@@ -73,6 +98,8 @@ def _make_adapter(fx_cfg=None):
     adapter.config = config
     adapter._client = MagicMock()
     adapter._voice_clients = {}
+    adapter._voice_call_generations = {}
+    adapter._voice_moving = set()
     adapter._voice_locks = {}
     adapter._voice_text_channels = {}
     adapter._voice_sources = {}
@@ -186,7 +213,7 @@ class TestPlayInVoiceChannelMixerPath:
 
         fake_pcm = b"\x00" * vm.FRAME_SIZE
         with patch.object(vm, "decode_to_pcm", return_value=fake_pcm):
-            assert await adapter.play_in_voice_channel(111, "x.mp3") is True
+            assert await adapter.play_in_voice_channel(111, "x.mp3") is False
 
         receiver.pause.assert_called_once()
         receiver.resume.assert_called_once()

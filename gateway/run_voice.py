@@ -16,7 +16,7 @@ import weakref
 from contextlib import suppress
 from difflib import SequenceMatcher
 from types import SimpleNamespace
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from agent.i18n import t
 from gateway.config import Platform
@@ -88,6 +88,10 @@ class GatewayVoiceMixin(GatewayVoiceRealtimeMixin):
         if hasattr(adapter, "_voice_input_callback"):
             adapter._voice_input_callback = functools.partial(
                 self._handle_voice_channel_input, adapter=adapter)
+        if hasattr(adapter, "_voice_input_authorizer"):
+            adapter._voice_input_authorizer = functools.partial(self._authorize_voice_capture, adapter=adapter)
+        if getattr(getattr(adapter, 'platform', None), 'value', None) == 'discord':
+            adapter._foundry_steer_callback = functools.partial(self._steer_foundry_turn, adapter=adapter)
         # Grok Voice calls: the adapter offers its side (audio, roster, text channel) as a
         # transport; the session owner lives here in core. Bound once, so a re-bind keeps the calls.
         transport = getattr(adapter, "voice_call_transport", None)
@@ -142,6 +146,8 @@ class GatewayVoiceMixin(GatewayVoiceRealtimeMixin):
         target.add(chat_id)
         if isinstance(other := getattr(adapter, clear_from, None), set):
             other.discard(chat_id)
+        if not enable and callable(on_muted := getattr(type(adapter), "auto_tts_muted", None)):
+            on_muted(adapter, chat_id)
 
     def _set_adapter_auto_tts_disabled(self, adapter, chat_id: str, disabled: bool) -> None:
         self._toggle_adapter_auto_tts_set(adapter, chat_id, disabled, enable=False)
@@ -231,20 +237,31 @@ class GatewayVoiceMixin(GatewayVoiceRealtimeMixin):
         """Guild whose voice call is this turn's audience: its speech plays there, and the agent is
         told about that call.
 
-        The live Discord object proves the guild. Without it (background completion, native-admission
-        restore) only the call's binding does: the guild whose bound text channel is this chat, or the
-        parent of this thread. A guild alone is not enough, since a call bound to channel A must not
-        speak a reply that belongs to channel B of the same server."""
-        if (guild_id := self._raw_guild_id(event)) is not None:
-            return guild_id
+        A guild alone is not enough: the call must be bound to this text chat or its parent."""
         bindings = getattr(adapter, "_voice_text_channels", None)
         if source.platform != Platform.DISCORD or not isinstance(bindings, dict):
             return None
         chats = {str(c) for c in (source.chat_id, source.parent_chat_id) if c}
+        if (guild_id := self._get_guild_id(event)) is not None:
+            return guild_id if str(bindings.get(guild_id)) in chats else None
         return next((int(gid) for gid, text_ch_id in list(bindings.items())
                      if str(text_ch_id) in chats), None)
 
-    async def _handle_voice_channel_join(self, event: MessageEvent) -> str:
+    def _voice_event_is_current(self, event: MessageEvent, adapter) -> bool:
+        generation = getattr(event, "_voice_call_generation", None)
+        if not isinstance(generation, str):
+            return True
+        guild_id = self._get_guild_id(event)
+        current = getattr(adapter, "voice_call_generation", None)
+        return bool(guild_id and callable(current) and current(guild_id) == generation
+                    and self._voice_call_guild_for(event, event.source, adapter) == guild_id)
+
+    def _chained_voice_event_is_stale(self, event: MessageEvent) -> bool:
+        return isinstance(getattr(event, "_voice_call_generation", None), str) and not self._voice_event_is_current(
+            event, self._intake_adapter_for(event.source),
+        )
+
+    async def _handle_voice_channel_join(self, event: MessageEvent, *, foundry_spike: bool = False) -> str:
         adapter = self._delivery_adapter_for(event.source)
         if not hasattr(adapter, "join_voice_channel"):
             return t("gateway.voice.channel_unsupported")
@@ -266,32 +283,34 @@ class GatewayVoiceMixin(GatewayVoiceRealtimeMixin):
             adapter._voice_mode_getter = lambda chat_id: self._voice_mode.get(
                 self._voice_key(Platform.DISCORD, str(chat_id), profile=voice_profile), "off")
         try:
-            success = await adapter.join_voice_channel(voice_channel)
+            success = await adapter.join_voice_channel(
+                voice_channel, text_channel_id=int(event.source.chat_id), source=event.source.to_dict(),
+                **({"foundry_spike": True} if foundry_spike else {}),
+            )
         except Exception as e:
             logger.warning("Failed to join voice channel: %s", e)
-            adapter._voice_input_callback = None
+            is_in_call = getattr(type(adapter), "is_in_voice_channel", None)
+            if not callable(is_in_call) or not is_in_call(adapter, guild_id):
+                adapter._voice_input_callback = None
             if not any(tok in str(e).lower() for tok in ("pynacl", "nacl", "davey")):
                 return t("gateway.voice.channel_join_failed", error=e)
             return t("gateway.voice.channel_deps_missing", hint=install_hint("discord"))
         if not success:
             adapter._voice_input_callback = None
             return t("gateway.voice.channel_join_permissions")
-        text_channel_id = int(event.source.chat_id)
-        # Moving to another text channel drops speech buffered for the old one (a same-channel rejoin
-        # keeps it); nothing awaits between this and the binding write, so no poll sees the gap.
-        previous = adapter._voice_text_channels.get(guild_id)
-        if previous is not None and previous != text_channel_id and hasattr(adapter, "discard_pending_voice_input"):
-            adapter.discard_pending_voice_input(guild_id)
-        adapter._voice_text_channels[guild_id] = text_channel_id
-        if hasattr(adapter, "_voice_sources"):
-            adapter._voice_sources[guild_id] = event.source.to_dict()
         self._apply_voice_mode(adapter, self._voice_key_for_source(event.source),
-                               event.source.chat_id, "all")
+                               event.source.chat_id, "voice_only" if foundry_spike else "all")
         # Say which voice pipeline actually engaged: Grok Voice falls back to classic silently
         # (deps, credential, config); otherwise the only evidence is a log line.
         session_for = getattr(adapter, "voice_realtime_session", None)
-        live = callable(session_for) and session_for(guild_id) is not None
+        live = not foundry_spike and callable(session_for) and session_for(guild_id) is not None
         pipeline = t("gateway.voice.channel_pipeline_supervisor" if live else "gateway.voice.channel_pipeline_classic")
+        if foundry_spike:
+            pipeline = ("Foundry GPT-Live: your mic, spoken replies, and a short slice of recent text from this chat "
+                        "go through Azure. Requests handed to Hermes use this text chat. A private text transcript of "
+                        "the call is saved on the Pi. As casual exchanges settle, captions are posted here, "
+                        "visible to anyone who can read this chat. "
+                        "/voice leave ends it.")
         joined, _, usage = t("gateway.voice.channel_joined", name=voice_channel.name).partition("\n")
         return "\n".join(part for part in (joined, pipeline, usage) if part)
 
@@ -356,14 +375,16 @@ class GatewayVoiceMixin(GatewayVoiceRealtimeMixin):
     def _is_duplicate_voice_transcript(self, binding: tuple, user_id: int, transcript: str) -> bool:
         """Suppress repeated STT outputs for one recent utterance (voice capture can emit it twice a
         few seconds apart -> a second queued run and overlapping spoken replies). ``binding`` is
-        (receiving bot's profile, guild, bound text channel): the store is runner-wide, and another
-        bot's copy of the utterance, or a new binding, is a separate turn."""
+        (receiving bot's profile, guild, bound text channel, call generation). Another bot's
+        copy of the utterance or a new call is a separate turn."""
         normalized = re.sub(r"[^\w\s]", "", re.sub(r"\s+", " ", transcript).strip().lower())
         if not normalized:
             return False
         now, key = time.monotonic(), (*binding, user_id)
         if not isinstance(recent_store := getattr(self, "_recent_voice_transcripts", None), dict):
             recent_store = self._recent_voice_transcripts = {}
+        for expired in [k for k, entries in recent_store.items() if not entries or now - entries[-1][0] > 12.0]:
+            del recent_store[expired]
         recent = [(ts, txt) for ts, txt in recent_store.get(key, []) if now - ts <= 12.0]
         if any(prior == normalized or (min(len(prior), len(normalized)) >= 16
                                        and SequenceMatcher(None, prior, normalized).ratio() >= 0.95)
@@ -439,8 +460,32 @@ class GatewayVoiceMixin(GatewayVoiceRealtimeMixin):
         self._canonicalize(source, transport_profile=getattr(adapter, "_owner_profile", None))  # ty: ignore[missing-attribute]
         return source
 
+    def _authorize_voice_capture(self, guild_id: int, user_id: int, *, adapter) -> bool:
+        """Check the same receive-profile and route policy before a streaming mic sends audio."""
+        text_id = adapter._voice_text_channels.get(guild_id)
+        if not text_id:
+            return False
+        source = self._voice_input_source(adapter, guild_id, user_id, text_id)
+        from gateway.session_identity import clear_identity
+        clear_identity(source)
+        return (self._canonicalize(source, transport_profile=getattr(adapter, "_owner_profile", None)) is not None
+                and self._voice_input_authorized_source(adapter, guild_id, user_id, source))
+
+    def _voice_input_authorized_source(self, adapter, guild_id: int, user_id: int, source) -> bool:
+        # The join-time source lacks per-event role authority. Recompute it for the actual speaker.
+        if callable(refresh := getattr(adapter, "_refresh_live_gates", None)):
+            refresh()
+        if isinstance(roles := getattr(adapter, "_allowed_role_ids", None), (set, frozenset)) and roles:
+            client = getattr(adapter, "_client", None)
+            guild = client.get_guild(guild_id) if client else None
+            source.role_authorized = guild is not None and adapter._role_grants(
+                str(user_id), guild=guild, is_dm=False) is True
+        return self._is_user_authorized_for_source(source)
+
     async def _handle_voice_channel_input(
-        self, guild_id: int, user_id: int, transcript: str, *, consult: bool = False, adapter=None
+        self, guild_id: int, user_id: int, transcript: str, *, consult: bool = False, adapter=None,
+        call_generation: str | None = None,
+        capture_is_current=None,
     ):
         """Handle transcribed voice (or a supervisor consult) from a voice channel. ``adapter``
         captured the audio; under multiplexing each profile's bot dispatches through its own
@@ -451,7 +496,9 @@ class GatewayVoiceMixin(GatewayVoiceRealtimeMixin):
         if adapter is None:
             adapter = self.adapters.get(Platform.DISCORD)
         text_ch_id = adapter._voice_text_channels.get(guild_id) if adapter else None
-        if not text_ch_id:
+        if not text_ch_id or (capture_is_current is not None and not capture_is_current()):
+            return
+        if call_generation is not None and adapter.voice_call_generation(guild_id) != call_generation:
             return
         source = self._voice_input_source(adapter, guild_id, user_id, text_ch_id)
         # The cached source still carries the previous speaker's identity (per-sender routes,
@@ -466,21 +513,12 @@ class GatewayVoiceMixin(GatewayVoiceRealtimeMixin):
         # before TELEGRAM_ALLOWED_USERS (or equivalent) was configured, or before the owner was removed from
         # it, must not silently receive a full agent response on gateway restart just because it has a
         # resume-pending marker (issue #23778).
-        # The /voice join copy never carries the per-event role grant (to_dict drops it), so a
-        # role-only speaker was always refused here. Recompute it for THIS speaker against the
-        # guild's current member, with the flag's message-path meaning, never the joiner's. The gate
-        # is refreshed first: config may have changed while the clip was being transcribed.
-        if callable(refresh := getattr(adapter, "_refresh_live_gates", None)):
-            refresh()
-        if isinstance(roles := getattr(adapter, "_allowed_role_ids", None), (set, frozenset)) and roles:
-            client = getattr(adapter, "_client", None)
-            guild = client.get_guild(guild_id) if client else None
-            source.role_authorized = guild is not None and adapter._role_grants(
-                str(user_id), guild=guild, is_dm=False) is True
-        if not self._is_user_authorized_for_source(source):
+        if not GatewayVoiceMixin._voice_input_authorized_source(self, adapter, guild_id, user_id, source):
             logger.debug("Unauthorized voice input from user %d, ignoring", user_id)
             return
-        binding = (getattr(adapter, "_owner_profile", None), guild_id, text_ch_id)
+        if call_generation is not None and adapter.voice_call_generation(guild_id) != call_generation:
+            return
+        binding = (getattr(adapter, "_owner_profile", None), guild_id, text_ch_id, call_generation)
         if not consult and self._is_duplicate_voice_transcript(binding, user_id, transcript):
             logger.info("Suppressing duplicate voice transcript for guild=%s user=%s (%d chars)",
                         guild_id, user_id, len(transcript))
@@ -489,10 +527,16 @@ class GatewayVoiceMixin(GatewayVoiceRealtimeMixin):
         if not consult:
             with suppress(Exception):
                 channel = adapter._client.get_channel(text_ch_id)
-                if channel:
+                if channel and (capture_is_current is None or capture_is_current()):
                     safe_text = transcript[:2000].replace("@everyone", "@\u200beveryone")
                     safe_text = safe_text.replace("@here", "@\u200bhere")
-                    await channel.send(t("gateway.voice.transcript_echo", user=user_id, text=safe_text))
+                    from discord import AllowedMentions
+
+                    await channel.send(
+                        t("gateway.voice.transcript_echo", user=user_id, text=safe_text),
+                        silent=True,
+                        allowed_mentions=AllowedMentions(users=False, roles=False, everyone=False),
+                    )
         # Bound text channel's channel_prompt and skills: voice input (consults included) gets the
         # same per-channel context, and a first spoken turn opens the session, the only point skills load.
         # A thread inherits its parent's bindings, as its typed messages do.
@@ -510,16 +554,52 @@ class GatewayVoiceMixin(GatewayVoiceRealtimeMixin):
         # Stamped up front so the typing indicator and the final text send agree: a consult
         # is voice-only unless voice.grok_live.discord_text_mirror opts its reply into the channel.
         text_mirror = False
+        voice_context = None
         if consult:
-            controller = self._voice_realtime_controller(adapter, guild_id)
-            text_mirror = self._voice_discord_text_mirror(controller)
+            if call_generation is not None:
+                text_mirror = True  # Foundry consults leave the full answer in the bound thread.
+                receiver = getattr(adapter, '_voice_receivers', {}).get(guild_id)
+                recent = getattr(getattr(receiver, '_foundry_input', None), 'recent_voice_context', None)
+                if callable(recent):
+                    voice_context = recent(user_id, call_generation, transcript)
+            else:
+                controller = self._voice_realtime_controller(adapter, guild_id)
+                text_mirror = self._voice_discord_text_mirror(controller)
         event = MessageEvent(
             source=source, text=transcript,
             message_type=MessageType.TEXT if consult else MessageType.VOICE,
             raw_message=SimpleNamespace(guild_id=guild_id, guild=None),
-            channel_prompt=channel_prompt, auto_skill=auto_skill,
-            voice_consult=consult, voice_text_mirror=text_mirror)
+            channel_prompt=channel_prompt, auto_skill=auto_skill, channel_context=voice_context,
+            allow_gateway_control=not (consult and call_generation is not None),
+            voice_consult=consult, voice_text_mirror=text_mirror, _voice_call_generation=call_generation)
+        if not self._voice_event_is_current(event, adapter):
+            return
+        if capture_is_current is not None and not capture_is_current():
+            return
         await adapter.handle_message(event)
+
+    def _steer_foundry_turn(self, guild_id, user_id, generation, request, correction, *, adapter) -> bool:
+        """A spoken correction may steer only the running consult it is answering."""
+        if (adapter.voice_call_generation(guild_id) != generation
+                or not self._authorize_voice_capture(guild_id, user_id, adapter=adapter)):
+            return False
+        source = self._voice_channel_source(adapter, guild_id, user_id)
+        if source is None:
+            return False
+        state = self._peek_session_state(self._session_key_for_source(source))
+        event = state.turn.running_event() if state else None
+        if isinstance(event, MessageEvent) and event._folded_voice_reply_event is not None:
+            event = event._folded_voice_reply_event
+        if (not isinstance(event, MessageEvent) or not event.voice_consult or event.allow_gateway_control
+                or event.text != request
+                or event._voice_call_generation != generation or event.source.user_id != str(user_id)
+                or self._session_key_for_source(event.source) != self._session_key_for_source(source)
+                or not self._voice_event_is_current(event, adapter)):
+            return False
+        agent = state.turn.agent if state is not None else None
+        if not callable(getattr(agent, 'steer', None)):
+            return False
+        return self._steer_running_agent(agent, self._steer_text_with_origin(correction, event))
 
     def _run_agent_start_streaming_tts(
         self, source: SessionSource, message_type: Optional[str],
@@ -619,10 +699,42 @@ class GatewayVoiceMixin(GatewayVoiceRealtimeMixin):
     def _should_echo_stt_transcripts(self) -> bool:
         return bool(getattr(self.config, "stt_echo_transcripts", True))
 
-    async def _send_voice_reply(self, event: MessageEvent, text: str) -> None:
+    async def _send_voice_reply(self, event: MessageEvent, text: str, *,
+                                turn_current: Callable[[], bool] | None = None) -> None:
         """Generate TTS audio and send as a voice message before the text reply. The TTS tool
         may return one combined file or several separately valid ones (combination unavailable /
         over a platform limit); legacy single-file results keep working."""
+        adapter = self._delivery_adapter_for(event.source)
+        guild_id = self._voice_call_guild_for(event, event.source, adapter)
+        capture = getattr(adapter, "voice_call_generation", None)
+        captured = getattr(event, "_voice_call_generation", None)
+        chained_input = isinstance(captured, str)
+        if not chained_input:
+            captured = capture(guild_id) if guild_id and callable(capture) else None
+        bound = isinstance(captured, str)
+
+        def reply_policy():
+            # Read-only: an opted-in voice sender also checks policy as it reads PCM.
+            return (self._delivery_adapter_for(event.source) is adapter
+                    and (not chained_input or turn_current is None or turn_current())
+                    and (self._reply_will_be_spoken(event.source, event.message_type) if chained_input
+                         else not self._voice_supervisor_owns_chat(event.source)
+                         and (getattr(self, "_voice_mode", None) or {}).get(
+                             self._voice_key_for_source(event.source)) != "off"))
+
+        def can_play_bound_reply():
+            return (guild_id is not None and callable(capture) and capture(guild_id) == captured
+                    and self._voice_event_is_current(event, adapter) and reply_policy())
+
+        if bound and not can_play_bound_reply():
+            return
+        if chained_input and callable(tts_egress := getattr(type(adapter), "auto_tts_egress_text", None)):
+            text = tts_egress(adapter, event, text)
+            if not text:
+                return
+        if chained_input and callable(play_committed := getattr(type(adapter), "play_committed_tts", None)):
+            if await play_committed(adapter, event, text, reply_policy, lambda _result: None):
+                return
         audio_path, actual_paths, error = None, [], None
         try:
             from speech.synthesis.text_normalize import _strip_markdown_for_tts
@@ -644,34 +756,41 @@ class GatewayVoiceMixin(GatewayVoiceRealtimeMixin):
                 return
             candidates = result.get("file_paths") or [result.get("file_path", audio_path)]
             paths = [str(p) for p in candidates if p and os.path.isfile(p)]
+            actual_paths = paths
+            if bound and not can_play_bound_reply():
+                return
             if not result.get("success") or not paths:
                 logger.warning("Auto voice reply TTS failed: %s", result.get("error"))
                 error = result.get("error") or "the speech engine wrote no audio file"
                 return
-            actual_paths = paths
-            await self._deliver_voice_reply(event, actual_paths)
+            if bound:
+                for path in actual_paths:
+                    if not can_play_bound_reply():
+                        break
+                    if not await adapter.play_in_voice_channel(
+                        guild_id, path, call_generation=captured, can_play=reply_policy,
+                    ):
+                        if can_play_bound_reply():
+                            error = "Discord voice playback failed"
+                        break
+            else:
+                await self._deliver_voice_reply(event, actual_paths)
         except Exception as e:
             logger.warning("Auto voice reply failed: %s", e, exc_info=True)
             error = str(e) or type(e).__name__
         finally:
             # The chat hears why once per failure streak; a delivered voice reply re-arms it.
-            adapter = self._delivery_adapter_for(event.source)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
-            if adapter is not None and (error is not None or actual_paths):
-                await report_voice_reply(adapter, event.source, error)
             for p in ({audio_path, *actual_paths} - {None}):
                 with suppress(OSError):
                     os.unlink(p)
+            if (error is not None or actual_paths) and (not bound or can_play_bound_reply()):
+                report_adapter = adapter if bound else self._delivery_adapter_for(event.source)
+                if report_adapter is not None:
+                    await report_voice_reply(report_adapter, event.source, error)
 
     async def _deliver_voice_reply(self, event: MessageEvent, audio_paths: list[str]) -> None:
-        """Play the files in the connected voice channel, else send them as voice messages."""
+        """Deliver attachments; call playback is selected and pinned before synthesis."""
         adapter = self._delivery_adapter_for(event.source)
-        guild_id = self._voice_call_guild_for(event, event.source, adapter)
-        play = getattr(adapter, "play_in_voice_channel", None)
-        is_in_vc = getattr(adapter, "is_in_voice_channel", None)
-        if guild_id and callable(play) and callable(is_in_vc) and is_in_vc(guild_id):
-            for path in audio_paths:
-                await play(guild_id, path)
-            return
         if not callable(send_voice := getattr(adapter, "send_voice", None)):
             return
         reply_anchor = self._reply_anchor_for_event(event)
