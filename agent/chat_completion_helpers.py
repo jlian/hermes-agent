@@ -1482,6 +1482,8 @@ def build_api_kwargs(agent, api_messages: list, tools_for_api: list | None = Non
         getattr(agent, "provider", None),
         getattr(agent, "base_url", None),
         getattr(agent, "session_id", None),
+        chat_model=getattr(agent, "model", None) if getattr(agent, "api_mode", None) == "chat_completions" else None,
+        turn_origin=getattr(agent, "_turn_origin", None),
     )
 
 

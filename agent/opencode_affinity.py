@@ -133,6 +133,10 @@ def merge_session_affinity_headers(
     provider: Optional[str],
     base_url: Optional[str],
     session_id: Optional[str] = None,
+    *,
+    chat_model: Optional[str] = None,
+    turn_origin: Optional[str] = None,
+    auxiliary_task: Optional[str] = None,
 ) -> dict[str, Any]:
     """Merge the affinity header(s) into ``kwargs["extra_headers"]`` (in place).
 
@@ -141,10 +145,32 @@ def merge_session_affinity_headers(
     """
     headers = opencode_session_headers(provider, base_url, session_id)
     headers.update(custom_provider_session_affinity_headers(base_url, session_id))
+    # Basalt can put a cache-parity fork on the foreground slot and overwrite
+    # the last reusable chat checkpoint. Separate the two lanes on this route
+    # without changing the fork's session identity or prompt bytes.
+    if (chat_model == "glimmer-local"
+            and provider in {"custom", "tomahawk", "custom:tomahawk"}
+            and (base_url or "").rstrip("/") == "https://llm.tomahawk.jlian.co/v1"):
+        if auxiliary_task == "title_generation":
+            headers["x-session-affinity"] = "hermes-title"
+        elif auxiliary_task == "compression":
+            key = resolve_affinity_key(session_id)
+            headers["x-session-affinity"] = f"hermes-compaction:{key}" if key else "hermes-compaction"
+        elif turn_origin == "side_question":
+            # A one-call /btw can borrow a warm prefix without claiming the
+            # foreground's routing key. A distinct key may force a cold read.
+            headers.pop("x-session-affinity", None)
+        else:
+            key = resolve_affinity_key(session_id)
+            if key:
+                lane = "review" if turn_origin == "background_review" else "chat"
+                headers["x-session-affinity"] = f"hermes-{lane}:{key}"
     if headers:
         existing = kwargs.get("extra_headers")
         merged = dict(existing) if isinstance(existing, dict) else {}
         for key, value in headers.items():
+            if key == "x-session-affinity" and any(name.lower() == key for name in merged):
+                continue
             merged.setdefault(key, value)
         kwargs["extra_headers"] = merged
     return kwargs
