@@ -79,7 +79,7 @@ class VoiceReceiver:
         self._capture_epoch = 0
         self._pause_epoch = 0
         self.chained_input = False
-        self._foundry_spike = False
+        self._azure_gpt_live = False
         self._foundry_input = None
         self._capture_loop: asyncio.AbstractEventLoop | None = None
         self._authorize_capture: Callable[[int], bool] | None = None

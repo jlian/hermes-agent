@@ -146,7 +146,7 @@ _NATIVE_SLASH_COMMAND_SPECS: tuple = (
        (("platform.discord.command.voice.choice_join", "join"), ("platform.discord.command.voice.choice_channel", "channel"),
         ("platform.discord.command.voice.choice_leave", "leave"), ("platform.discord.command.voice.choice_mode_on", "on"),
         ("platform.discord.command.voice.choice_tts", "tts"), ("platform.discord.command.voice.choice_mode_off", "off"),
-        ("platform.discord.command.voice.choice_status", "status"), ("Foundry GPT-Live (private test)", "foundry"))),),
+        ("platform.discord.command.voice.choice_status", "status"))),),
      "/voice {mode}", None),
     ("update", "slash.update.description", (), "/update", "platform.discord.command.update.followup"),
     ("restart", "platform.discord.command.restart.description", (), "/restart", "platform.discord.command.restart.followup"),
@@ -3182,7 +3182,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
 
     def _uses_fenced_voice(self, guild_id: int) -> bool:
         receiver = getattr(self, "_voice_receivers", {}).get(guild_id)
-        return self._committed_reply_playout_enabled() or getattr(receiver, "_foundry_spike", False) is True
+        return self._committed_reply_playout_enabled() or getattr(receiver, "_azure_gpt_live", False) is True
 
     def _load_discord_int_config(self, key: str, default: int, *, minimum: int = 0) -> int:
         """Read a non-secret integer from the top-level ``discord`` config."""
@@ -3428,7 +3428,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         return calls.session(guild_id) if calls is not None else None
 
     async def join_voice_channel(self, channel, *, text_channel_id: int | None = None, source: dict | None = None,
-                                 foundry_spike: bool = False) -> bool:
+                                 azure_gpt_live: bool = False) -> bool:
         """Join a voice channel; returns True on success. ``text_channel_id`` stores the
         transcription-routing binding so programmatic joins work without ``/voice join``.
         A receiver that cannot start leaves the channel and raises: a bot that cannot hear
@@ -3439,7 +3439,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         async with self._voice_locks.setdefault(guild_id, asyncio.Lock()):
             existing = self._voice_clients.get(guild_id)
             if existing and existing.is_connected():
-                if foundry_spike or getattr(self._voice_receivers.get(guild_id), "_foundry_spike", False) is True:
+                if azure_gpt_live or getattr(self._voice_receivers.get(guild_id), "_azure_gpt_live", False) is True:
                     raise RuntimeError("Use /voice leave before switching voice modes.")
                 if existing.channel.id != channel.id:
                     self._revoke_voice_call(guild_id)
@@ -3460,20 +3460,21 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 self._reset_voice_timeout(guild_id)
                 self._bind_voice_text_channel(guild_id, text_channel_id, source)
                 return True
-            fenced = foundry_spike or self._committed_reply_playout_enabled()
+            fenced = azure_gpt_live or self._committed_reply_playout_enabled()
             chained = None
             extra = getattr(getattr(self, "config", None), "extra", {})
             owner = foundry_key = None
-            if foundry_spike:
-                from plugins.platforms.discord.voice.foundry_spike import FoundryInput, load_key, private_owner
+            if azure_gpt_live:
+                from plugins.platforms.discord.voice.azure_gpt_live import FoundryInput, azure_connection, load_key, private_owner
 
                 owner = private_owner(channel, source)
                 if owner is None or not text_channel_id:
                     raise RuntimeError("Foundry requires one human in the voice channel: you.")
+                foundry_url, foundry_deployment = azure_connection(extra["azure_gpt_live"])
                 foundry_key = await asyncio.to_thread(load_key)
                 if not foundry_key:
                     raise RuntimeError("The Foundry API key is not configured.")
-            if foundry_spike or extra.get("nemotron_streaming") is True:
+            if azure_gpt_live or extra.get("nemotron_streaming") is True:
                 assert discord is not None
                 voice_cls = _voice_mixer_module().fenced_playout.FencedVoiceClient if fenced else discord.VoiceClient
 
@@ -3481,8 +3482,9 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                     nonlocal chained
                     vc = voice_cls(client, target)
                     receiver = VoiceReceiver(vc, allowed_user_ids=self._allowed_user_ids)
-                    if foundry_spike:
-                        chained = FoundryInput(self, guild_id, receiver, owner)
+                    if azure_gpt_live:
+                        chained = FoundryInput(self, guild_id, receiver, owner, url=foundry_url,
+                                               deployment=foundry_deployment)
                     else:
                         chained = ChainedInput(self, guild_id, receiver)
                     chained.enable_capture()  # No registered call or capture grants yet.
@@ -3495,7 +3497,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             else:
                 vc = await channel.connect()
             self._voice_clients[guild_id] = vc
-            if foundry_spike:
+            if azure_gpt_live:
                 self._cancel_voice_timeout(guild_id)
             else:
                 self._reset_voice_timeout(guild_id)
@@ -3521,12 +3523,12 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                             else self._voice_listen_loop(guild_id))
                 self._voice_listen_tasks[guild_id] = asyncio.ensure_future(listener)
 
-            if not foundry_spike:
+            if not azure_gpt_live:
                 start_listener()
             # Grok Voice speaks through the mixer, so it forces a mixer install even with the
             # voice_fx extras off (the ambient bed stays fx-gated).
             calls = getattr(self, "_voice_live_calls", None)
-            rt_cfg = await asyncio.to_thread(calls.load_config) if calls is not None and not foundry_spike else None
+            rt_cfg = await asyncio.to_thread(calls.load_config) if calls is not None and not azure_gpt_live else None
 
             # Mixer is best-effort; failure falls back to one-shot FFmpegPCMAudio playback.
             if getattr(self, "_voice_fx_cfg", {}).get("enabled") or fenced or rt_cfg is not None:
@@ -3535,7 +3537,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 except Exception as e:
                     logger.warning("Voice mixer failed to start: %s", e)
 
-            if foundry_spike:
+            if azure_gpt_live:
                 assert isinstance(chained, FoundryInput)
                 try:
                     await chained.begin(self._voice_mixers.get(guild_id), foundry_key)
@@ -3746,7 +3748,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
     def _reset_voice_timeout(self, guild_id: int) -> None:
         """Reset the auto-disconnect inactivity timer."""
         self._cancel_voice_timeout(guild_id)
-        if getattr(getattr(self, '_voice_receivers', {}).get(guild_id), '_foundry_spike', False) is True:
+        if getattr(getattr(self, '_voice_receivers', {}).get(guild_id), '_azure_gpt_live', False) is True:
             return  # Foundry owns its timeout and counts only authorized caller activity.
         timeout = self._voice_timeout_limit()
         if timeout <= 0:
@@ -3877,14 +3879,14 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         try:
             while receiver._running:
                 calls = getattr(self, "_voice_live_calls", None)
-                rt = calls if (calls is not None and not getattr(receiver, "_foundry_spike", False)
+                rt = calls if (calls is not None and not getattr(receiver, "_azure_gpt_live", False)
                                and calls.has_session(guild_id)) else None
                 if rt is not None and rt.session(guild_id) is None:
                     # Reconnects exhausted: reclaim threads and fall back to the classic
                     # silence-detection + STT path.
                     await asyncio.to_thread(rt.stop, guild_id)
                     rt = None
-                if rt is None and chained is not None and not getattr(receiver, "_foundry_spike", False):
+                if rt is None and chained is not None and not getattr(receiver, "_azure_gpt_live", False):
                     chained.enable_capture()
                 # Grok Voice streams continuously into server-side VAD, so it polls fast; the
                 # classic path only needs silence granularity.
@@ -3909,7 +3911,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                     return
                 if chained is not None:
                     await chained.poll()
-                    if receiver._foundry_spike and getattr(chained, "ended", False):
+                    if receiver._azure_gpt_live and getattr(chained, "ended", False):
                         # This listener owns the exact receiver and removes itself before leave,
                         # so leave won't cancel the task performing the disconnect.
                         if self._voice_listen_tasks.get(guild_id) is asyncio.current_task():
@@ -3953,7 +3955,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 and self._voice_input_authorizer(guild_id, user_id))
 
     async def _foundry_seed_history(self, guild_id: int, user_id: int) -> list:
-        from plugins.platforms.discord.voice.foundry_spike import seed_visible_history
+        from plugins.platforms.discord.voice.azure_gpt_live import seed_visible_history
 
         text_id = self._voice_text_channels.get(guild_id)
         vc = self._voice_clients.get(guild_id)
@@ -3973,7 +3975,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             bridge.queue_turn_update(bridge.owner, event._voice_call_generation, event.text, kind, text)
 
     def _foundry_bridge_for_event(self, event):
-        from plugins.platforms.discord.voice.foundry_spike import FoundryInput
+        from plugins.platforms.discord.voice.azure_gpt_live import FoundryInput
 
         for guild_id, text_id in self._voice_text_channels.items():
             if str(text_id) != event.source.chat_id or self.voice_call_generation(guild_id) != event._voice_call_generation:

@@ -261,7 +261,7 @@ class GatewayVoiceMixin(GatewayVoiceRealtimeMixin):
             event, self._intake_adapter_for(event.source),
         )
 
-    async def _handle_voice_channel_join(self, event: MessageEvent, *, foundry_spike: bool = False) -> str:
+    async def _handle_voice_channel_join(self, event: MessageEvent, *, azure_gpt_live: bool = False) -> str:
         adapter = self._delivery_adapter_for(event.source)
         if not hasattr(adapter, "join_voice_channel"):
             return t("gateway.voice.channel_unsupported")
@@ -285,7 +285,7 @@ class GatewayVoiceMixin(GatewayVoiceRealtimeMixin):
         try:
             success = await adapter.join_voice_channel(
                 voice_channel, text_channel_id=int(event.source.chat_id), source=event.source.to_dict(),
-                **({"foundry_spike": True} if foundry_spike else {}),
+                **({"azure_gpt_live": True} if azure_gpt_live else {}),
             )
         except Exception as e:
             logger.warning("Failed to join voice channel: %s", e)
@@ -299,13 +299,13 @@ class GatewayVoiceMixin(GatewayVoiceRealtimeMixin):
             adapter._voice_input_callback = None
             return t("gateway.voice.channel_join_permissions")
         self._apply_voice_mode(adapter, self._voice_key_for_source(event.source),
-                               event.source.chat_id, "voice_only" if foundry_spike else "all")
+                               event.source.chat_id, "voice_only" if azure_gpt_live else "all")
         # Say which voice pipeline actually engaged: Grok Voice falls back to classic silently
         # (deps, credential, config); otherwise the only evidence is a log line.
         session_for = getattr(adapter, "voice_realtime_session", None)
-        live = not foundry_spike and callable(session_for) and session_for(guild_id) is not None
+        live = not azure_gpt_live and callable(session_for) and session_for(guild_id) is not None
         pipeline = t("gateway.voice.channel_pipeline_supervisor" if live else "gateway.voice.channel_pipeline_classic")
-        if foundry_spike:
+        if azure_gpt_live:
             pipeline = ("Foundry GPT-Live: your mic, spoken replies, and a short slice of recent text from this chat "
                         "go through Azure. Requests handed to Hermes use this text chat. A private text transcript of "
                         "the call is saved on the Pi. As casual exchanges settle, captions are posted here, "

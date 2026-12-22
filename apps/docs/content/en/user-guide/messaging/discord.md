@@ -859,6 +859,31 @@ It never invokes batch Whisper in this mode. Set `discord.nemotron_streaming` to
 and reload the gateway to restore the ordinary batch input path. This does not change
 Grok live calls, audio attachments, text routing, approvals, or reply playback.
 
+### Azure GPT-Live for Discord calls
+
+Opt in to the Azure Foundry WebSocket for `/voice join` from a Discord text channel or thread:
+
+```yaml
+discord:
+  azure_gpt_live:
+    enabled: true
+    endpoint: https://YOUR-RESOURCE.openai.azure.com
+    deployment: gpt-live-1.2
+```
+
+Set `AZURE_GPT_LIVE_API_KEY` in the gateway profile's `.env`, not in YAML. `deployment`
+is the Azure deployment name, which may differ from the model name. The speaking voice uses
+`voice.gpt_live.voice` (defaults to `marin`). This opt-in is Discord-only: it does not change
+`voice.voice_chat_mode`, standalone STT/TTS, or Desktop. When enabled it takes precedence over
+Grok and classic Discord voice and does not fall back if Azure cannot start. Leave it disabled
+to keep the normal Grok/classic selection. Restart the gateway after changing these settings.
+
+The caller must be the only human in the room. Azure receives mic audio and a bounded slice
+of recent visible text from the initiating chat. Hermes runs real work in that chat, and casual
+exchanges produce partial captions there during the call. A private diagnostic text trace is
+saved on the gateway host. The bridge warns and hangs up after two minutes without caller
+activity, with no fixed client-side call duration or automatic rejoin.
+
 ### Voice Channel Audio Effects (ambient + verbal acks)
 
 When the bot is in a voice channel, you can give it a more conversational feel: a short verbal acknowledgement ("let me look into that") before it starts working, and a subtle ambient "thinking" bed that plays underneath while tools run — the speech ducks the ambient down and swells it back when finished, similar to Grok voice mode.

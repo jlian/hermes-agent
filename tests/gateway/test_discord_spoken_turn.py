@@ -105,12 +105,12 @@ async def test_spoken_packet_precedes_model_completion(setup, monkeypatch, tmp_p
     bridge = None
     if foundry:
         from gateway.voice_realtime.mixin import GatewayVoiceRealtimeMixin
-        from plugins.platforms.discord.voice.foundry_spike import FoundryInput
+        from plugins.platforms.discord.voice.azure_gpt_live import FoundryInput
 
         event.voice_consult = event.voice_text_mirror = True
         event.allow_gateway_control = False
         event.source.user_id = '42'
-        bridge = FoundryInput(adapter, 1, peer.receiver, 42)
+        bridge = FoundryInput(adapter, 1, peer.receiver, 42, url='ws://127.0.0.1:1', deployment='test-live')
         bridge.current = lambda: True
         bridge._speaker_allowed = lambda user_id: user_id == bridge.owner
         bridge.pending_turn = (event._voice_call_generation, event.text, asyncio.get_running_loop().create_future())

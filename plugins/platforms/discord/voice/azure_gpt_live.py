@@ -1,4 +1,4 @@
-"""Private one-speaker Foundry trial. Reuses the Discord receiver and fenced mixer."""
+"""Azure GPT-Live call bridge for a single authorized Discord caller."""
 from __future__ import annotations
 
 import asyncio
@@ -17,8 +17,6 @@ from .foundry_commentary import LiveCommentaryQueue
 from .nemotron import ChainedInput
 
 log = logging.getLogger(__name__)
-URL = 'wss://clawsita-voice-jlian.openai.azure.com/openai/v1/live/sessions'
-MODEL = 'gpt-live-1.2'
 INSTRUCTIONS = """You are Clawsita, a calm, friendly voice assistant for the household.
 Speak warmly and naturally, at an unhurried pace. Be clear and direct, not overly cheerful.
 
@@ -102,14 +100,14 @@ async def seed_visible_history(channel, member, bot_id):
     return list(reversed(items)) if voice_history_readable(channel, member) else []
 
 
-def _save_voice_trace(profile_home: Path, started: str, events: list, clean: bool) -> None:
+def _save_voice_trace(profile_home: Path, started: str, events: list, clean: bool, deployment: str) -> None:
     directory = profile_home / 'voice-transcripts'
     directory.mkdir(mode=0o700, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix='.foundry-', dir=directory)
     temp = Path(name)
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as out:
-            json.dump({'started': started, 'model': MODEL, 'clean_close': clean, 'events': events},
+            json.dump({'started': started, 'model': deployment, 'clean_close': clean, 'events': events},
                       out, ensure_ascii=False)
         temp.replace(temp.with_name(temp.name[1:] + '.json'))
     finally:
@@ -137,6 +135,18 @@ def load_key():
 
     path = Path(get_hermes_home()) / '.env'
     return os.environ.get(KEY) or dotenv_values(path, interpolate=False).get(KEY)
+
+
+def azure_connection(settings):
+    endpoint = settings.get('endpoint')
+    deployment = settings.get('deployment')
+    if not isinstance(endpoint, str) or not re.fullmatch(
+        r'https://[a-z0-9][a-z0-9-]*\.openai\.azure\.com/?', endpoint
+    ):
+        raise RuntimeError('Set discord.azure_gpt_live.endpoint to the HTTPS Azure OpenAI resource origin.')
+    if not isinstance(deployment, str) or not deployment.strip():
+        raise RuntimeError('Set discord.azure_gpt_live.deployment to the Azure deployment name.')
+    return 'wss://' + endpoint.removeprefix('https://').rstrip('/') + '/openai/v1/live/sessions', deployment
 
 
 def delegation_request(fragments, offset_ms):
@@ -169,9 +179,11 @@ def to_foundry(pcm: bytes) -> bytes:
 
 
 class FoundryInput(ChainedInput):
-    def __init__(self, adapter, guild_id, receiver, owner):
+    def __init__(self, adapter, guild_id, receiver, owner, *, url, deployment):
         super().__init__(adapter, guild_id, receiver)
-        receiver._foundry_spike = True
+        self.url = url
+        self.deployment = deployment
+        receiver._azure_gpt_live = True
         receiver.MIN_SPEECH_DURATION = 0.02  # Send each packet; Foundry decides the speech boundary.
         self.owner = owner
         receiver._foundry_input = self
@@ -462,7 +474,7 @@ class FoundryInput(ChainedInput):
         if not self.current() or not mixer.reserve_speech_stream(child, self.current):
             raise RuntimeError('Foundry could not reserve the call mixer')
         try:
-            async with connect(URL, additional_headers={'api-key': key},
+            async with connect(self.url, additional_headers={'api-key': key},
                                                       open_timeout=6, close_timeout=1) as ws:
                 async def send(kind, **fields):
                     async with asyncio.timeout(6):
@@ -769,7 +781,7 @@ class FoundryInput(ChainedInput):
                 if not self._speaker_allowed(self.owner):
                     raise BridgeFailure('call_changed_before_start')
                 await send('session.start', event_id='start', session={
-                    'model': MODEL, 'instructions': INSTRUCTIONS,
+                    'model': self.deployment, 'instructions': INSTRUCTIONS,
                     'audio': {'output': {'voice': voice or 'marin'}}, 'delegation': {'type': 'client'},
                     **({'input': history} if history else {}),
                 })
@@ -882,7 +894,7 @@ class FoundryInput(ChainedInput):
                         worker.cancel()
                     await asyncio.gather(*pending_delegates, return_exceptions=True)
         except Exception as exc:
-            log.warning('Discord Foundry spike ended (reason=%s queued_pcm=%d)',
+            log.warning('Discord Azure GPT-Live ended (reason=%s queued_pcm=%d)',
                         str(exc) if isinstance(exc, BridgeFailure) else type(exc).__name__, child.buffered_bytes)
             if not self.ready.is_set():
                 raise RuntimeError('Foundry WebSocket did not start') from None
@@ -905,9 +917,9 @@ class FoundryInput(ChainedInput):
                 for fragment in self.captions.eligible(self.transcripts['output']):
                     trace('settled_output', fragment=fragment)
                 try:
-                    await asyncio.to_thread(_save_voice_trace, trace_home, trace_started, trace_events, clean)
+                    await asyncio.to_thread(_save_voice_trace, trace_home, trace_started, trace_events, clean, self.deployment)
                 except (OSError, ValueError, TypeError) as exc:
                     log.warning('Could not save Foundry voice trace (%s)', type(exc).__name__)
-            log.info('Discord Foundry spike finished: opened=%s clean=%s PCM=%d transcript_fragments=%d/%d',
+            log.info('Discord Azure GPT-Live finished: opened=%s clean=%s PCM=%d transcript_fragments=%d/%d',
                      opened is not None, clean, self.received_audio, len(self.transcripts['input']),
                      len(self.transcripts['output']))

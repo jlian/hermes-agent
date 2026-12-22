@@ -67,7 +67,7 @@ class SettledCaptionCursor:
 async def publish_voice_transcript(client, guild_id, text_id, owner_id, events, *, is_current=None):
     import discord
     from agent.redact import redact_for_egress
-    from .foundry_spike import voice_history_readable
+    from .azure_gpt_live import voice_history_readable
 
     if client is None or not text_id:
         return None

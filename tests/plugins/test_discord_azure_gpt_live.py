@@ -13,11 +13,21 @@ import pytest
 from dotenv import dotenv_values
 from websockets.asyncio.server import serve
 
-from plugins.platforms.discord.voice import foundry_spike
+from plugins.platforms.discord.voice import azure_gpt_live
 from plugins.platforms.discord.voice.fenced_playout import FencedPCM, FencedVoiceClient
 from plugins.platforms.discord.voice.grok_audio import upsample_24k_mono_to_48k_stereo
 from plugins.platforms.discord.voice_mixer import VoiceMixer
 from tests.plugins.test_discord_nemotron_input import capture
+
+
+def test_azure_connection_uses_configured_resource_and_deployment():
+    settings = {'endpoint': 'https://test-resource.openai.azure.com/', 'deployment': 'my-live-deployment'}
+    assert azure_gpt_live.azure_connection(settings) == (
+        'wss://test-resource.openai.azure.com/openai/v1/live/sessions', 'my-live-deployment')
+    for endpoint in ('', 'http://test.openai.azure.com', 'https://test.openai.azure.com.example.net',
+                     'https://test.openai.azure.com@elsewhere.net', 'https://test.openai.azure.com/path'):
+        with pytest.raises(RuntimeError, match='discord.azure_gpt_live.endpoint'):
+            azure_gpt_live.azure_connection({**settings, 'endpoint': endpoint})
 
 
 @pytest.mark.asyncio
@@ -41,10 +51,10 @@ async def test_seed_visible_history_checks_access_and_bounds_text():
 
     thread = SimpleNamespace(permissions_for=lambda _: perms, history=history, is_private=lambda: True,
                              get_member=lambda _: membership)
-    assert await foundry_spike.seed_visible_history(thread, caller, 11) == []
+    assert await azure_gpt_live.seed_visible_history(thread, caller, 11) == []
     assert not seen
     membership = caller
-    seed = await foundry_spike.seed_visible_history(thread, caller, 11)
+    seed = await azure_gpt_live.seed_visible_history(thread, caller, 11)
     assert len(seed) == 24 and seen == [50]
     assert seed[0]['content'][0]['text'] == '21'
     assert seed[-2]['content'][0]['text'] == 'x' * 1200
@@ -56,7 +66,7 @@ async def test_dead_foundry_listener_disconnects_its_call(capture):
     from unittest.mock import AsyncMock
 
     adapter, receiver, _, _, _, _ = capture
-    receiver._foundry_spike = True
+    receiver._azure_gpt_live = True
     adapter._voice_live_calls = None
     adapter._on_voice_disconnect = None
     adapter.leave_voice_channel = AsyncMock()
@@ -285,19 +295,19 @@ async def test_foundry_discord_audio(capture, monkeypatch, caplog, live, tmp_pat
     limited = live == 'limit'
     if recover:
         live = False
-        monkeypatch.setattr(foundry_spike, 'PROMISE_QUIET', 0.15, raising=False)
+        monkeypatch.setattr(azure_gpt_live, 'PROMISE_QUIET', 0.15, raising=False)
     if progress:
         live = False
-        monkeypatch.setattr(foundry_spike, 'FIRST_PROGRESS_SECONDS', 0.3, raising=False)
+        monkeypatch.setattr(azure_gpt_live, 'FIRST_PROGRESS_SECONDS', 0.3, raising=False)
     if limited:
-        monkeypatch.setattr(foundry_spike, 'IDLE_SECONDS', 3.5, raising=False)
-        monkeypatch.setattr(foundry_spike, 'IDLE_WARNING_SECONDS', 1.0, raising=False)
+        monkeypatch.setattr(azure_gpt_live, 'IDLE_SECONDS', 3.5, raising=False)
+        monkeypatch.setattr(azure_gpt_live, 'IDLE_WARNING_SECONDS', 1.0, raising=False)
     if steering or replacing or limited or barge or aside or style or card or streaming:
         live = False
     path = os.environ.get('FOUNDRY_LIVE_SMOKE_ENV')
     if live and not path:
         pytest.skip('set FOUNDRY_LIVE_SMOKE_ENV explicitly for the bounded Azure test')
-    key = dotenv_values(Path(path), interpolate=False).get(foundry_spike.KEY) if live and path else 'test-key'
+    key = dotenv_values(Path(path), interpolate=False).get(azure_gpt_live.KEY) if live and path else 'test-key'
     assert key, 'Foundry API key not configured'
     monkeypatch.setattr('speech.voice.live_policy.voice_section', lambda: {'gpt_live': {'voice': 'ripple'}})
     adapter, receiver, _, push, sink, _ = capture
@@ -311,11 +321,17 @@ async def test_foundry_discord_audio(capture, monkeypatch, caplog, live, tmp_pat
     owner = SimpleNamespace(id=42, bot=False)
     other = SimpleNamespace(id=43, bot=False)
     channel.members = [owner]
-    assert foundry_spike.private_owner(channel, {'user_id': '42'}) == 42
+    assert azure_gpt_live.private_owner(channel, {'user_id': '42'}) == 42
     channel.members.append(other)
-    assert foundry_spike.private_owner(channel, {'user_id': '42'}) is None
+    assert azure_gpt_live.private_owner(channel, {'user_id': '42'}) is None
     channel.members.pop()
-    bridge = foundry_spike.FoundryInput(adapter, 7, receiver, 42)
+    if live and path:
+        import yaml
+        config = yaml.safe_load(Path(path).with_name('config.yaml').read_text())
+        url, deployment = azure_gpt_live.azure_connection(config['discord']['azure_gpt_live'])
+    else:
+        url, deployment = '', 'synthetic-live-deployment'
+    bridge = azure_gpt_live.FoundryInput(adapter, 7, receiver, 42, url=url, deployment=deployment)
     mixer = VoiceMixer()
     adapter._voice_mixers = {7: mixer}
     adapter._is_allowed_user = lambda *a, **kw: True
@@ -337,7 +353,7 @@ async def test_foundry_discord_audio(capture, monkeypatch, caplog, live, tmp_pat
     second_sentence = asyncio.Event()
     finish_barged_turn = asyncio.Event()
     limit_warning = asyncio.Event()
-    caplog.set_level('DEBUG', logger=foundry_spike.__name__)
+    caplog.set_level('DEBUG', logger=azure_gpt_live.__name__)
     requests = []
     corrections = []
 
@@ -428,7 +444,7 @@ async def test_foundry_discord_audio(capture, monkeypatch, caplog, live, tmp_pat
     async def peer(ws):
         assert ws.request.headers['api-key'] == 'test-key'
         session = json.loads(await ws.recv())['session']
-        assert session['model'] == foundry_spike.MODEL
+        assert session['model'] == deployment
         assert session['audio']['output']['voice'] == 'ripple'
         assert session['delegation'] == {'type': 'client'}
         assert session['input'] == adapter._foundry_seed_history.return_value
@@ -679,7 +695,7 @@ async def test_foundry_discord_audio(capture, monkeypatch, caplog, live, tmp_pat
         await exercise()
     else:
         async with serve(peer, '127.0.0.1', 0) as server:
-            monkeypatch.setattr(foundry_spike, 'URL', f'ws://127.0.0.1:{next(iter(server.sockets)).getsockname()[1]}')
+            bridge.url = f'ws://127.0.0.1:{next(iter(server.sockets)).getsockname()[1]}'
             await exercise()
     (trace,) = (tmp_path / 'voice-transcripts').glob('foundry-*.json')
     assert trace.stat().st_mode & 0o777 == 0o600

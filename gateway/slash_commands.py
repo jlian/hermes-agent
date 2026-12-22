@@ -901,12 +901,12 @@ class GatewaySlashCommandsMixin(
             _set_mode(mode)
             return t(reply_key)
         if args in {"channel", "join"}:
-            # Temporary household spike: use the existing menu without relying on a new choice.
             if event.source.platform == Platform.DISCORD:
-                return await self._handle_voice_channel_join(event, foundry_spike=True)
+                extra = getattr(getattr(adapter, "config", None), "extra", None)
+                live = extra.get("azure_gpt_live") if isinstance(extra, dict) else None
+                if isinstance(live, dict) and live.get("enabled") is True:
+                    return await self._handle_voice_channel_join(event, azure_gpt_live=True)
             return await self._handle_voice_channel_join(event)
-        if args == "foundry" and event.source.platform == Platform.DISCORD:
-            return await self._handle_voice_channel_join(event, foundry_spike=True)
         if args == "leave":
             return await self._handle_voice_channel_leave(event)
         if args == "status":

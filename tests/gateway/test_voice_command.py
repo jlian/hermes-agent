@@ -523,21 +523,22 @@ class TestVoiceChannelCommands:
         assert "classic transcription" in result
 
     @pytest.mark.asyncio
-    async def test_foundry_slash_dispatch_is_opt_in(self, runner):
+    async def test_azure_gpt_live_join_discloses_cloud_and_caption_destination(self, runner):
         adapter = AsyncMock()
+        adapter.config.extra = {"azure_gpt_live": {"enabled": True}}
         channel = MagicMock(name="private channel")
         channel.name = "Private"
         adapter.get_user_voice_channel = AsyncMock(return_value=channel)
         adapter.join_voice_channel = AsyncMock(return_value=True)
         from gateway.config import Platform
 
-        event = self._make_discord_event("/voice foundry")
+        event = self._make_discord_event("/voice join")
         event.source.platform = Platform.DISCORD
         runner.adapters[event.source.platform] = adapter
         result = await runner._handle_voice_command(event)
         assert "recent text from this chat go through Azure" in result
         call = adapter.join_voice_channel.await_args
-        assert call and call.kwargs["foundry_spike"] is True
+        assert call and call.kwargs["azure_gpt_live"] is True
         assert runner._voice_mode["discord:123"] == "voice_only"
 
     @pytest.mark.asyncio
@@ -625,23 +626,27 @@ class TestVoiceChannelCommands:
         runner._send_voice_reply.assert_not_awaited()
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("command,chat_id,platform_name,expected", [
-        ("join", "1578285226860351558", "DISCORD", True),
-        ("join", "123", "DISCORD", True),
-        ("channel", "123", "DISCORD", True),
-        ("join", "123", "TELEGRAM", False),
+    @pytest.mark.parametrize("command,platform_name,extra,expected", [
+        ("join", "DISCORD", {}, False),
+        ("join", "DISCORD", {"azure_gpt_live": {"enabled": False}}, False),
+        ("join", "DISCORD", {"azure_gpt_live": {"enabled": True}}, True),
+        ("channel", "DISCORD", {"azure_gpt_live": {"enabled": True}}, True),
+        ("join", "TELEGRAM", {"azure_gpt_live": {"enabled": True}}, False),
     ])
     async def test_regular_join_routes_foundry_on_discord_only(
-        self, runner, monkeypatch, command, chat_id, platform_name, expected,
+        self, runner, monkeypatch, command, platform_name, extra, expected,
     ):
         from gateway.config import Platform
 
-        event = self._make_discord_event(f"/voice {command}", chat_id=chat_id)
+        event = self._make_discord_event(f"/voice {command}")
         event.source.platform = getattr(Platform, platform_name)
+        adapter = AsyncMock()
+        adapter.config.extra = extra
+        runner.adapters[event.source.platform] = adapter
         join = AsyncMock(return_value="joined")
         monkeypatch.setattr(runner, "_handle_voice_channel_join", join)
         assert await runner._handle_voice_command(event) == "joined"
-        join.assert_awaited_once_with(event, **({"foundry_spike": True} if expected else {}))
+        join.assert_awaited_once_with(event, **({"azure_gpt_live": True} if expected else {}))
 
 
     @pytest.mark.asyncio
