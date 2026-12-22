@@ -330,15 +330,17 @@ class StreamTransportMixin:
             stale_ids, result = (), None
         new_message_id = getattr(result, "message_id", None)
         self._ceiling_observe(result)
-        if stale_ids:  # best-effort preview cleanup; never delete the message just sent
-            await self._delete_previews(stale_ids, skip=new_message_id, label="Fresh-final")
-            self._preview_message_ids = set()
+        # Record delivery before cleanup can be cancelled. Discord may already
+        # have deleted the preview even if we never receive the delete response.
         self._adopt_message_id(new_message_id)
         self._already_sent = True
         self._last_sent_text = text
         if is_turn_final:
             self._final_response_sent = True
             self._record_turn_final_payload(text)
+        if stale_ids:  # best-effort preview cleanup; never delete the message just sent
+            await self._delete_previews(stale_ids, skip=new_message_id, label="Fresh-final")
+            self._preview_message_ids = set()
         return True
 
     def _adopt_message_id(self, message_id) -> None:

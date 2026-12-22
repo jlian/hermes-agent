@@ -177,6 +177,41 @@ class TestCancelledBestEffortDeliveryFinalizes:
     """
 
     @pytest.mark.asyncio
+    async def test_cancel_during_preview_delete_keeps_acknowledged_final(self):
+        from gateway.run_turn import GatewayTurnMixin
+
+        adapter = _make_adapter()
+        adapter.send.side_effect = [
+            SimpleNamespace(success=True, message_id="initial_preview"),
+            SimpleNamespace(success=True, message_id="fresh_final"),
+        ]
+        consumer = GatewayStreamConsumer(adapter=adapter, chat_id="chat", config=StreamConsumerConfig())
+        await consumer._send_or_edit("Partial answer")
+        final = "Complete answer."
+        consumer._accumulated = final
+        deleted_on_server = asyncio.Event()
+
+        async def delete(chat_id, message_id):
+            assert (chat_id, message_id) == ("chat", "initial_preview")
+            deleted_on_server.set()
+            await asyncio.Future()  # The server deleted it; the response hasn't arrived.
+
+        adapter.delete_message.side_effect = delete
+        task = asyncio.create_task(consumer._try_fresh_final(final))
+        try:
+            await asyncio.wait_for(deleted_on_server.wait(), timeout=1)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        assert consumer.message_id == "fresh_final"
+        await consumer._on_cancelled()
+        adapter.edit_message.assert_not_awaited()
+        assert GatewayTurnMixin._run_agent_stream_confirmed_final_delivery(consumer, final)
+        assert not GatewayTurnMixin._run_agent_stream_confirmed_final_delivery(consumer, "A different answer.")
+
+    @pytest.mark.asyncio
     async def test_cancel_with_fresh_final_enabled_delivers_and_flags_via_handler(self):
         """With fresh_final_after_seconds enabled and an aged preview, the
         finalized cancel-path delivery is eligible for fresh-final
