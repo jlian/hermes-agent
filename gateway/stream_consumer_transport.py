@@ -313,11 +313,13 @@ class StreamTransportMixin:
         notifying = bool(getattr(type(self.adapter), 'STREAM_FINAL_NOTIFIES', False))
         stale_ids = self._stale_preview_ids(segment_only=notifying)
         try:
-            if notifying and is_turn_final and len(stale_ids) == 1 and text == self._last_sent_text:
-                result = await self._replace_complete_preview(text)
+            replace = getattr(type(self.adapter), 'send_replacing_stream_preview', None)
+            metadata = self._metadata_for_send(final=is_turn_final)
+            if notifying and is_turn_final and len(stale_ids) == 1 and callable(replace):
+                result = await replace(self.adapter, chat_id=self.chat_id, content=text,
+                                       preview_id=str(next(iter(stale_ids))), metadata=metadata)
             else:
-                result = await self.adapter.send(
-                    chat_id=self.chat_id, content=text, metadata=self._metadata_for_send(final=is_turn_final))
+                result = await self.adapter.send(chat_id=self.chat_id, content=text, metadata=metadata)
         except Exception as e:
             logger.debug("Fresh-final send failed, falling back to edit: %s", e)
             if not await self._uncertain_send_fully_shown(e):
@@ -331,9 +333,14 @@ class StreamTransportMixin:
             logger.warning("Fresh-final send may have landed; not re-delivering it by edit")
             self._edit_supported = False
             self._delivery_ambiguous = is_turn_final
-            stale_ids, result = (), None
+            stale_ids, result = set(), None
         new_message_id = getattr(result, "message_id", None)
         self._ceiling_observe(result)
+        raw_response = getattr(result, 'raw_response', None)
+        if isinstance(raw_response, dict) and (discarded := raw_response.get('discarded_stream_preview_id')):
+            stale_ids.discard(discarded)
+            self._preview_message_ids.discard(discarded)
+            self._segment_preview_message_ids.discard(discarded)
         if stale_ids and (new_message_id or not notifying):  # keep Discord's preview without a confirmed replacement ID
             await self._delete_previews(stale_ids, skip=new_message_id, label="Fresh-final")
             self._preview_message_ids = set()
@@ -344,32 +351,6 @@ class StreamTransportMixin:
             self._final_response_sent = True
             self._record_turn_final_payload(text)
         return True
-
-    async def _replace_complete_preview(self, text: str):
-        """Hide a complete preview without deleting it before the notifying send lands."""
-        preview_id = self._message_id
-        placeholder = 'Posting the final reply…'
-        replacement_id = None
-        try:
-            # Even a timed-out edit may have applied. Be ready to restore it if the send fails.
-            self._last_sent_text = placeholder
-            try:
-                await self._edit_message(message_id=preview_id, content=placeholder)
-            except Exception:
-                logger.debug('Could not collapse completed stream preview', exc_info=True)
-            result = await self.adapter.send(
-                chat_id=self.chat_id, content=text, metadata=self._metadata_for_send(final=True))
-            if getattr(result, 'success', False):
-                replacement_id = getattr(result, 'message_id', None)
-            return result
-        finally:
-            if not replacement_id or str(replacement_id) == str(preview_id):
-                try:
-                    restored = await self._edit_message(message_id=preview_id, content=text)
-                    if restored.success:
-                        self._last_sent_text = text
-                except Exception:
-                    logger.debug('Could not restore completed stream preview', exc_info=True)
 
     def _adopt_message_id(self, message_id) -> None:
         """Retarget edits at ``message_id``; None → "__no_edit__" sentinel so we never edit it."""

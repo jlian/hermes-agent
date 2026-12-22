@@ -745,7 +745,7 @@ async def test_discord_streaming_notifies_only_at_actual_final(monkeypatch, tmp_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('final_fails', [False, True])
-async def test_discord_replaces_complete_preview_without_flashing_two_answers(monkeypatch, tmp_path, final_fails):
+async def test_discord_replaces_complete_preview_without_an_intermediate_edit(monkeypatch, tmp_path, final_fails):
     from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
 
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
@@ -757,7 +757,8 @@ async def test_discord_replaces_complete_preview_without_flashing_two_answers(mo
         if kwargs.get('silent'):
             visible[102] = content
             return SimpleNamespace(id=102)
-        assert visible[102] != text, 'The complete preview is still present when the final posts'
+        assert visible[102] == text, 'Keep the preview unchanged until Discord acknowledges the final'
+        assert content == text, 'The notifying post must contain the complete answer'
         order.append('final')
         if final_fails:
             raise RuntimeError('test: final was rejected')
@@ -769,6 +770,7 @@ async def test_discord_replaces_complete_preview_without_flashing_two_answers(mo
         order.append('edit')
 
     async def delete():
+        assert visible[103] == text
         del visible[102]
         order.append('delete')
 
@@ -783,8 +785,16 @@ async def test_discord_replaces_complete_preview_without_flashing_two_answers(mo
     consumer = GatewayStreamConsumer(adapter=adapter, chat_id='554', metadata={'thread_id': '555'},
                                      config=StreamConsumerConfig())
     assert await consumer._send_or_edit(text)
+    original_record = adapter._record_response_async
+
+    async def record(reply_to, result, content, final, metadata=None):
+        if final and result.success:
+            assert 102 not in visible, 'Remove the preview before bookkeeping can delay cleanup'
+        return await original_record(reply_to, result, content, final, metadata)
+
+    monkeypatch.setattr(adapter, '_record_response_async', record)
     assert await consumer._finalize_edit(text)
-    assert order == ['edit', 'final', 'edit' if final_fails else 'delete']
+    assert order == (['final'] if final_fails else ['final', 'delete'])
     assert visible == {102 if final_fails else 103: text}
 
 

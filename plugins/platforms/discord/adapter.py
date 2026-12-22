@@ -2567,12 +2567,17 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         await channel.get_partial_message(int(message_id)).delete()
         return True
 
+    async def send_replacing_stream_preview(self, *, chat_id: str, content: str, preview_id: str,
+                                            metadata: Optional[dict[str, Any]] = None) -> SendResult:
+        return await self.send(chat_id, content, metadata=metadata, _stream_preview_id=preview_id)
+
     async def send(
         self,
         chat_id: str,
         content: str,
         reply_to: Optional[str] = None,
-        metadata: Optional[dict[str, Any]] = None
+        metadata: Optional[dict[str, Any]] = None,
+        *, _stream_preview_id: Optional[str] = None,
     ) -> SendResult:
         """Send a message to a Discord channel or thread (metadata thread_id wins over
         chat_id; forum channels auto-create a thread post since they reject direct sends)."""
@@ -2635,6 +2640,20 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                     else:
                         raise
                 message_ids.append(str(msg.id))
+            # Start cleanup on the resolved channel as soon as the full replacement
+            # is acknowledged, before waiting for the local response ledger.
+            discarded_preview = None
+            if (final_delivery and message_ids and _stream_preview_id and _stream_preview_id.isdecimal()
+                    and _stream_preview_id not in message_ids):
+                try:
+                    async with asyncio.timeout(1):
+                        await channel.get_partial_message(int(_stream_preview_id)).delete()
+                    discarded_preview = _stream_preview_id
+                except Exception as exc:
+                    if discord is not None and isinstance(exc, discord.NotFound):
+                        discarded_preview = _stream_preview_id
+                    else:
+                        logger.debug('Discord preview cleanup failed; allowing the stream cleanup fallback', exc_info=True)
             # Track the last sent message for history backfill (skips the full history scan).
             if message_ids:
                 _target_id = thread_id or chat_id
@@ -2648,7 +2667,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             result = SendResult(
                 success=True,
                 message_id=message_ids[0] if message_ids else None,
-                raw_response={"message_ids": message_ids}
+                raw_response={"message_ids": message_ids, **(
+                    {"discarded_stream_preview_id": discarded_preview} if discarded_preview else {})}
             )
             return await self._record_response_async(reply_to, result, content, final_delivery, metadata)
         except Exception as e:  # pragma: no cover - defensive logging
