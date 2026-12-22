@@ -744,6 +744,51 @@ async def test_discord_streaming_notifies_only_at_actual_final(monkeypatch, tmp_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('final_fails', [False, True])
+async def test_discord_replaces_complete_preview_without_flashing_two_answers(monkeypatch, tmp_path, final_fails):
+    from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
+
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    text = 'Uptime is about three days.'
+    visible = {}
+    order = []
+
+    async def send(content, **kwargs):
+        if kwargs.get('silent'):
+            visible[102] = content
+            return SimpleNamespace(id=102)
+        assert visible[102] != text, 'The complete preview is still present when the final posts'
+        order.append('final')
+        if final_fails:
+            raise RuntimeError('test: final was rejected')
+        visible[103] = content
+        return SimpleNamespace(id=103)
+
+    async def edit(*, content):
+        visible[102] = content
+        order.append('edit')
+
+    async def delete():
+        del visible[102]
+        order.append('delete')
+
+    preview = SimpleNamespace(edit=edit, delete=delete)
+    channel = SimpleNamespace(id=555, send=send, get_partial_message=lambda _: preview)
+    adapter = DiscordAdapter(PlatformConfig(enabled=True, token='***', extra={'notifications': 'important'}))
+    def get_channel(channel_id):
+        assert channel_id == 555, 'Preview edit, final send, and cleanup must all target the thread'
+        return channel
+
+    adapter._client = SimpleNamespace(get_channel=get_channel)
+    consumer = GatewayStreamConsumer(adapter=adapter, chat_id='554', metadata={'thread_id': '555'},
+                                     config=StreamConsumerConfig())
+    assert await consumer._send_or_edit(text)
+    assert await consumer._finalize_edit(text)
+    assert order == ['edit', 'final', 'edit' if final_fails else 'delete']
+    assert visible == {102 if final_fails else 103: text}
+
+
+@pytest.mark.asyncio
 async def test_notifications_important_applies_to_forum_starter_and_continuations(monkeypatch, tmp_path):
     import discord
 
