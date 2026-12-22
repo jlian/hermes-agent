@@ -23,7 +23,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from run_agent import AIAgent
+from tests.fixtures.storage_seed import seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
@@ -148,5 +151,49 @@ def test_preflight_runs_fourth_compaction_pass_at_cap_six(monkeypatch, tmp_path)
         f"got {len(compress_calls)} passes"
     )
     assert len(compress_calls) == 6
+
+
+@pytest.mark.parametrize(
+    "old_model,old_provider,url,expect_compacted",
+    [
+        ("gpt-6.2-sol", "copilot", "https://llm.tomahawk.jlian.co/v1", True),
+        ("glimmer-local", "tomahawk", "https://llm.tomahawk.jlian.co/v1", False),
+        ("gpt-6.2-sol", "copilot", "https://another-provider.example/v1", False),
+    ],
+)
+def test_cold_model_switch_first_request(
+    monkeypatch, tmp_path, old_model, old_provider, url, expect_compacted,
+):
+    from agent.agent_init_session import agent_interface
+
+    agent = _make_agent(monkeypatch, tmp_path, max_attempts=3)
+    store = agent_interface(agent)
+    seed_session(store, agent.session_id, "discord", model=old_model)
+    store.sessions.update_system_prompt(
+        agent.session_id, f"Previous prompt\n\nModel: {old_model}\nProvider: {old_provider}",
+    )
+    store.sessions.update_model(agent.session_id, "glimmer-local", "tomahawk", base_url=url)
+    agent.model, agent.provider, agent.base_url = "glimmer-local", "tomahawk", url
+    agent._cached_system_prompt = None
+    agent.context_compressor.threshold_tokens = 209_715
+    sentinel = "UNCOMPACTED_MIDDLE_SENTINEL"
+    history = [
+        {"role": "user" if i % 2 == 0 else "assistant", "content": f"message {i}"}
+        for i in range(60)
+    ]
+    history[25]["content"] = (sentinel + " apples and oranges ") * 30_000
+    agent.client.chat.completions.create.return_value = _stop_response()
+
+    def summarize(messages, _system_message, **_kwargs):
+        return [messages[0], {"role": "assistant", "content": "Compact summary"}, messages[-1]], "Compact system"
+
+    with patch.object(agent, "_compress_context", side_effect=summarize):
+        result = agent.run_conversation("hello", conversation_history=history)
+
+    wire = agent.client.chat.completions.create.call_args_list[0].kwargs["messages"]
+    assert result["completed"] is True
+    assert sum(m.get("content") == "hello" for m in wire) == 1
+    assert any(m.get("content") == "Compact summary" for m in wire) is expect_compacted
+    assert any(sentinel in str(m.get("content")) for m in wire) is not expect_compacted
 
 

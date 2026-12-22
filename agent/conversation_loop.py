@@ -817,7 +817,7 @@ def _refresh_bot_chat_tools(agent) -> None:
                        agent.session_id, exc)
 
 
-def _restore_or_build_system_prompt(agent, system_message, conversation_history):
+def _restore_or_build_system_prompt(agent, system_message, conversation_history) -> bool | None:
     """Restore the cached system prompt from the session DB or build it fresh.
 
     Mutates ``agent._cached_system_prompt`` and persists a freshly-built prompt on first
@@ -918,6 +918,11 @@ def _restore_or_build_system_prompt(agent, system_message, conversation_history)
         restore_plugin_prompt_sections(agent, stored_prompt)
         reconstruct_static_prefix(agent, system_message=system_message)
         return
+    model_route_changed = any(
+        (old := identity_line_value(stored_prompt or "", label))
+        and old != str(getattr(agent, attr, "") or "").strip()
+        for label, attr in (("Model", "model"), ("Provider", "provider"))
+    )
     if stored_prompt:
         stored_state = "stale_runtime"
         logger.info(
@@ -980,6 +985,7 @@ def _restore_or_build_system_prompt(agent, system_message, conversation_history)
         persist_tools=True,
     )
     stamp_prompt_epoch(agent, refresh_epoch)
+    return model_route_changed
 
 
 def _stored_prompt_matches_runtime(agent, prompt: str) -> bool:
