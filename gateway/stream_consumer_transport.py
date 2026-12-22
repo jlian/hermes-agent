@@ -310,16 +310,10 @@ class StreamTransportMixin:
         # after a split, deleting sealed heads would erase delivered text.
         if self._turn_split_delivery:
             return False
-        notifying = bool(getattr(type(self.adapter), 'STREAM_FINAL_NOTIFIES', False))
-        stale_ids = self._stale_preview_ids(segment_only=notifying)
+        stale_ids = self._stale_preview_ids(segment_only=bool(getattr(type(self.adapter), 'STREAM_FINAL_NOTIFIES', False)))
         try:
-            replace = getattr(type(self.adapter), 'send_replacing_stream_preview', None)
-            metadata = self._metadata_for_send(final=is_turn_final)
-            if notifying and is_turn_final and len(stale_ids) == 1 and callable(replace):
-                result = await replace(self.adapter, chat_id=self.chat_id, content=text,
-                                       preview_id=str(next(iter(stale_ids))), metadata=metadata)
-            else:
-                result = await self.adapter.send(chat_id=self.chat_id, content=text, metadata=metadata)
+            result = await self.adapter.send(
+                chat_id=self.chat_id, content=text, metadata=self._metadata_for_send(final=is_turn_final))
         except Exception as e:
             logger.debug("Fresh-final send failed, falling back to edit: %s", e)
             if not await self._uncertain_send_fully_shown(e):
@@ -333,15 +327,10 @@ class StreamTransportMixin:
             logger.warning("Fresh-final send may have landed; not re-delivering it by edit")
             self._edit_supported = False
             self._delivery_ambiguous = is_turn_final
-            stale_ids, result = set(), None
+            stale_ids, result = (), None
         new_message_id = getattr(result, "message_id", None)
         self._ceiling_observe(result)
-        raw_response = getattr(result, 'raw_response', None)
-        if isinstance(raw_response, dict) and (discarded := raw_response.get('discarded_stream_preview_id')):
-            stale_ids.discard(discarded)
-            self._preview_message_ids.discard(discarded)
-            self._segment_preview_message_ids.discard(discarded)
-        if stale_ids and (new_message_id or not notifying):  # keep Discord's preview without a confirmed replacement ID
+        if stale_ids:  # best-effort preview cleanup; never delete the message just sent
             await self._delete_previews(stale_ids, skip=new_message_id, label="Fresh-final")
             self._preview_message_ids = set()
         self._adopt_message_id(new_message_id)
