@@ -9,11 +9,13 @@ import os
 import re
 import tempfile
 from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime, timezone, UTC
 from pathlib import Path
 from typing import Callable
 
+from .foundry_cards import is_spoken_card_reply
 from .foundry_commentary import LiveCommentaryQueue
+from .foundry_standby import StandbyWake, voiced_frame
 from .nemotron import ChainedInput
 
 log = logging.getLogger(__name__)
@@ -30,17 +32,17 @@ Backend tools:
 
 Delegate to the backend when:
 - The request needs a backend capability or careful reasoning.
-- A correction changes the work already requested.
+- While Hermes is working, delegate the caller’s follow-up even if it is a tangent you could normally answer, a correction, or an unclear or tool-dependent request. No special words are required. Open a client delegation and let Hermes decide whether to answer separately, apply a correction, or ask the caller. Never say the running task changed or promise tool work before Hermes confirms.
 - The caller explicitly asks Hermes to handle it.
 - The caller asks you to change how you speak for this call, such as “speak slower,” “speak faster,” or “be briefer.”
 - The caller answers a spoken clarification with the word “answer” followed by the question code. Never answer a clarification for the caller.
 - The caller says “approve once” or “deny” followed by an approval code they read from the Discord card. Never supply or guess an approval code or answer for the caller.
 
 Do not delegate when:
+The following exceptions apply only when no Hermes request is running.
 - You can answer directly, including casual conversation, a story, or a straightforward explanation.
 - You can answer from the conversation or a still-current result.
-- You need a brief clarification to understand the request.
-- The caller explicitly asks a brief side question while Hermes is working and you can answer without tools. Answer it directly without changing the running task.
+- You need a brief clarification to understand a new request.
 
 Delegate before giving an answer that depends on backend work. Wait for the result.
 Do not invent progress or guess the result.
@@ -49,12 +51,69 @@ KEY = 'AZURE_GPT_LIVE_API_KEY'
 SILENCE = bytes(960)  # 20 ms of 24 kHz PCM16 mono
 PLAYOUT_WINDOW = 2 * 192_000
 PROMISE_QUIET = 3.0
-FIRST_PROGRESS_SECONDS = 12.0
-REPEAT_PROGRESS_SECONDS = 20.0
 IDLE_SECONDS = 120.0
 IDLE_WARNING_SECONDS = 15.0
+DELEGATED_VOICE_LIMIT_SECONDS = 600.0
 _PROGRESS_ASIDES = frozenset({"how's it going", 'how is it going', 'any progress', 'any update',
                               'are you still working', "what's the status", 'what is the status'})
+
+
+def next_mic_tick(tick: float, now: float) -> float:
+    # Keep the sample clock through ordinary jitter. After a stall, catch up
+    # only a few frames at once, not the entire elapsed wall time.
+    return max(tick + .02, now - .06)
+
+
+def _commentary_frames(text: str):
+    # Foundry accepts 500 tokens per append. Bound each frame conservatively
+    # by its UTF-8 bytes, not the length of the reply; preserve all its text.
+    data = text.encode('utf-8')
+    start = 0
+    while start < len(data):
+        stop = min(start + 500, len(data))
+        if stop < len(data):
+            boundary = max(data.rfind(b' ', stop - 100, stop), data.rfind(b'\n', stop - 100, stop))
+            if boundary >= 0:
+                stop = boundary + 1
+            while (data[stop] & 0xC0) == 0x80:
+                stop -= 1
+        yield data[start:stop].decode('utf-8')
+        start = stop
+
+
+class VoiceIdleTimer:
+    def __init__(self, now, *, idle_seconds, warning_seconds, work_seconds):
+        self.idle_seconds = idle_seconds
+        self.warning_seconds = warning_seconds
+        self.work_seconds = work_seconds
+        self.last_activity = now
+        self.busy_since = None
+        self.warning_current = False
+
+    def caller_activity(self, now):
+        self.last_activity = now
+        self.warning_current = False
+
+    def check(self, now, *, busy=False):
+        if busy:
+            if self.busy_since is None:
+                self.busy_since = now
+            self.warning_current = False
+            if now - self.busy_since >= self.work_seconds:
+                return 'work_timeout'
+            return None
+        if self.busy_since is not None:
+            self.busy_since = None
+            self.caller_activity(now)
+        idle = now - self.last_activity
+        if idle >= self.idle_seconds:
+            return 'idle_timeout'
+        if not self.warning_current and idle >= self.idle_seconds - self.warning_seconds:
+            self.warning_current = True
+            return 'warn'
+        return None
+
+
 _VOICE_STYLE = {
     'speak slower': 'Use a slower, unhurried speaking pace for the rest of this call.',
     'speak faster': 'Use a quicker but clear speaking pace for the rest of this call.',
@@ -76,7 +135,7 @@ def voice_history_readable(channel, member):
 async def seed_visible_history(channel, member, bot_id):
     """The newest visible Discord text, with the same size limits as Desktop."""
     from agent.redact import redact_for_egress
-    from .foundry_captions import TRANSCRIPT_HEADING
+    from .foundry_captions import is_caption_message
 
     if not voice_history_readable(channel, member):
         return []
@@ -86,7 +145,10 @@ async def seed_visible_history(channel, member, bot_id):
         if (msg.is_system() or msg.webhook_id or msg.interaction_metadata or msg.components
                 or (msg.author.bot and msg.author.id != bot_id)):
             continue
-        if msg.author.id == bot_id and msg.content.startswith(('Joined voice channel ', 'Left voice channel.', TRANSCRIPT_HEADING)):
+        if msg.author.id == bot_id and (is_caption_message(msg) or msg.content.startswith(('Joined voice channel ', 'Left voice channel.',
+                                                                'Voice will disconnect in about ',
+                                                                'Voice disconnected due to inactivity.',
+                                                                '**Voice transcript (partial)**'))):
             continue
         text = ' '.join(redact_for_egress(msg.content, urls=True).split())[:1200]
         if not text:
@@ -115,8 +177,7 @@ def _save_voice_trace(profile_home: Path, started: str, events: list, clean: boo
 
 _WORK_PROMISE = re.compile(
     r"^(?:(?:okay|ok|sure|alright)[,.! ]+)?(?:i'll|i will|let me) "
-    r"(?:check|look up|find|search|pull up|look into|verify)\b", re.I)
-_CORRECTION = re.compile(r'^(?:actually|instead|correction)\b[\s,:]+\S', re.I)
+    r"(?:check|look up|find|search|pull up|look into|verify)\b", re.IGNORECASE)
 
 
 class BridgeFailure(Exception):
@@ -179,10 +240,17 @@ def to_foundry(pcm: bytes) -> bytes:
 
 
 class FoundryInput(ChainedInput):
-    def __init__(self, adapter, guild_id, receiver, owner, *, url, deployment):
+    def __init__(self, adapter, guild_id, receiver, owner, *, url, deployment, caption_emoji=None):
         super().__init__(adapter, guild_id, receiver)
         self.url = url
         self.deployment = deployment
+        extra = getattr(getattr(adapter, 'config', None), 'extra', None)
+        settings = extra.get('azure_gpt_live') if isinstance(extra, dict) else None
+        emojis = settings.get('caption_emojis') if isinstance(settings, dict) else None
+        self.caption_emoji = caption_emoji if caption_emoji is not None else (
+            emojis.get(str(owner), emojis.get(owner)) if isinstance(emojis, dict) else None
+        )
+        self.standby_enabled = isinstance(settings, dict) and settings.get('standby') is True
         receiver._azure_gpt_live = True
         receiver.MIN_SPEECH_DURATION = 0.02  # Send each packet; Foundry decides the speech boundary.
         self.owner = owner
@@ -192,11 +260,10 @@ class FoundryInput(ChainedInput):
         self.stop_requested = asyncio.Event()
         self.current: Callable[[], bool] = lambda: False
         self.transcripts = {'input': [], 'output': []}
+        self._consult_input = {}
         self.received_audio = 0
         self.pending_turn: tuple[str, str, asyncio.Future[str]] | None = None
         self._turn_updates = deque(maxlen=32)
-        from .foundry_captions import PlaybackCaptions
-        self.captions = PlaybackCaptions()
         self.context_before = None
         self.clarify_card = None
         self.approval_card = None
@@ -205,7 +272,7 @@ class FoundryInput(ChainedInput):
         if not card.is_pending() or not self.queue_turn_update(self.owner, generation, request, 'commentary',
                 'Hermes is waiting on an approval. Review the command in Discord. The card tells you how to answer by voice.'):
             return False
-        self.approval_card = (self.pending_turn, card)
+        self.approval_card = (self.pending_turn, card, asyncio.get_running_loop().time())
         return True
 
     def queue_clarify(self, generation, request, entry, question):
@@ -228,7 +295,8 @@ class FoundryInput(ChainedInput):
         if not self.queue_turn_update(self.owner, generation, request, 'commentary',
                                       f'{question}{options} To reply by voice, say: Answer {code}, then your answer.'):
             return False
-        self.clarify_card = (owner, SpokenClarify(code, resolve, lambda: get_pending(entry.clarify_id) is entry))
+        self.clarify_card = (owner, SpokenClarify(code, resolve, lambda: get_pending(entry.clarify_id) is entry),
+                             asyncio.get_running_loop().time())
         return True
 
     def recent_voice_context(self, user_id, generation, request):
@@ -239,9 +307,7 @@ class FoundryInput(ChainedInput):
         from agent.redact import redact_for_egress
 
         rows = [(start, 'Caller', text) for start, end, text in self.transcripts['input']
-                if end <= self.context_before]
-        rows.extend((start, 'Clawsita', text) for start, end, text in self.captions.eligible(self.transcripts['output'])
-                    if end <= self.context_before)
+                if end <= self.context_before and (start, end, text) not in self._consult_input]
         segments = []
         for _, name, text in sorted(rows, key=lambda row: row[0])[-32:]:
             if segments and name == segments[-1][0]:
@@ -263,19 +329,19 @@ class FoundryInput(ChainedInput):
         if kind != 'reply_boundary' and (not text.strip() or (kind == 'reply_snapshot' and len(text) > 800)):
             return False
         from agent.redact import redact_for_egress
-        self._turn_updates.append((pending, kind, redact_for_egress(text, urls=True)[:800]))
+        content = redact_for_egress(text, urls=True)
+        self._turn_updates.append((pending, kind, content[:800] if kind == 'thinking' else content))
         return True
 
     def complete_turn(self, user_id, generation, request, response, *, interrupted):
         from agent.redact import redact_for_egress
-        from speech.voice.live_delegation import spoken_reply
 
         pending = self.pending_turn
         if (pending is None or pending[:2] != (generation, request) or pending[2].done()
                 or generation != self._capture_generation() or not self._speaker_allowed(user_id)):
             return False
-        text = '' if interrupted else spoken_reply(redact_for_egress(response or ''))
-        pending[2].set_result(text or 'There is no spoken result. Check the text thread.')
+        text = '' if interrupted else redact_for_egress(response or '')
+        pending[2].set_result(text if text.strip() else 'There is no spoken result. Check the text thread.')
         return True
 
     def _speaker_allowed(self, user_id):
@@ -284,6 +350,11 @@ class FoundryInput(ChainedInput):
     def _capture_generation(self):
         return super()._capture_generation() if self.current() else None
 
+    def _caller_muted(self):
+        state = self.adapter._voice_clients[self.guild_id].channel.voice_states.get(self.owner)
+        if state is not None:
+            return bool(getattr(state, 'self_mute', False) or getattr(state, 'mute', False))
+
     async def begin(self, mixer, key):
         generation = self.adapter.voice_call_generation(self.guild_id)
         if not generation or not key or mixer is None:
@@ -291,7 +362,8 @@ class FoundryInput(ChainedInput):
         binding = self.adapter._voice_transport_guard(self.guild_id)
         mute = self.adapter._voice_reply_mutes.get(self.guild_id)
         vc = self.adapter._voice_clients[self.guild_id]
-        self.current = lambda: (binding() and self.adapter._voice_reply_mutes.get(self.guild_id) is mute
+        self.current = lambda: (binding() and self.adapter._voice_receivers.get(self.guild_id) is self.receiver
+                                and self.adapter._voice_reply_mutes.get(self.guild_id) is mute
                                 and private_owner(vc.channel, {'user_id': self.owner}) == self.owner)
         self.task = asyncio.create_task(self._run(mixer, key))
         readiness = asyncio.create_task(self.ready.wait())
@@ -322,59 +394,54 @@ class FoundryInput(ChainedInput):
         return
 
     async def _run(self, mixer, key):
+        loop = asyncio.get_running_loop()
+        last_reset = None
+        standby = StandbyWake(self, to_foundry) if self.standby_enabled else None
+        try:
+            while self.current() and not self.stop_requested.is_set():
+                outcome = await self._run_session(mixer, key, last_reset=last_reset, standby=standby)
+                if outcome is None:
+                    return
+                # Provider offsets and IDs restart with the socket. Never match new
+                # events against fragments, card challenges, or updates from the old one.
+                self.transcripts = {'input': [], 'output': []}
+                self.context_before = None
+                self.approval_card = self.clarify_card = None
+                self._turn_updates.clear()
+                if outcome == 'standby':
+                    assert standby is not None
+                    await standby.wake.wait()
+                    if not standby.triggered or not self._speaker_allowed(self.owner):
+                        return
+                    last_reset = None
+                    continue
+                last_reset = loop.time()
+                try:
+                    await asyncio.wait_for(self.stop_requested.wait(), timeout=.35)
+                except TimeoutError:
+                    pass
+        finally:
+            if standby is not None:
+                await standby.finish()
+                self.receiver.update_capture_grants(frozenset())
+
+    async def _run_session(self, mixer, key, *, last_reset, standby):
         import numpy as np
         from websockets.asyncio.client import connect
-        from ..voice_mixer import CommittedSpeechChild
+        from websockets.exceptions import ConnectionClosed
         from .grok_audio import upsample_24k_mono_to_48k_stereo
         from .foundry_reply import ReplySpeechStream
-        from .foundry_captions import SettledCaptionCursor, publish_voice_transcript, recognize_played_pcm
+        from .foundry_captions import LiveCaptions, send_bound_voice_text
+        from gateway.config import load_gateway_config
 
         queued_bytes = 0
         audible_until = packet_through = 0
-        timed_chunks = output_chunks = 0
         loop = asyncio.get_running_loop()
-        # A local recognizer sees only PCM that crossed the packet fence, not
-        # Azure's generated tail nor the caller's microphone.
-        last_caption_packet = float('-inf')
-        caption_from = 0
-        caption_task = None
-        caption_attempts = caption_decoded = 0
-
-        def capture_played(pcm):
-            nonlocal last_caption_packet
-            if output_chunks and not timed_chunks:
-                now = loop.time()
-                if np.abs(np.frombuffer(pcm, '<i2')[::4].astype(np.int32)).max(initial=0) > 96:
-                    last_caption_packet = now
-                if now - last_caption_packet < .25:
-                    self.captions.capture(pcm)
-
-        async def verify_caption(pcm, fragments):
-            nonlocal caption_attempts, caption_decoded
-            caption_attempts += 1
-            text = await asyncio.to_thread(recognize_played_pcm, bytes(19200) + pcm)
-            caption_decoded += bool(text.strip())
-            self.captions.confirm_transcript(fragments, text)
-
-        def submit_caption():
-            nonlocal caption_from, caption_task
-            if caption_task is not None and not caption_task.done():
-                return
-            pcm = self.captions.take_pcm()
-            if not pcm:
-                return
-            output = self.transcripts['output']
-            fragments = output[max(caption_from, len(output) - 48):]
-            caption_from = len(output)
-            if fragments:
-                caption_task = asyncio.create_task(verify_caption(pcm, fragments))
-
         def packet_handed_off(begin, end):
             nonlocal packet_through
             packet_through = end
-            self.captions.packet(begin, end)
 
-        child = CommittedSpeechChild(gain=1.0, on_packet=packet_handed_off, on_pcm=capture_played)
+        child = mixer.create_committed_speech(gain=1.0, on_packet=packet_handed_off)
         from hermes_constants import get_hermes_home
 
         trace_home = get_hermes_home()
@@ -383,42 +450,72 @@ class FoundryInput(ChainedInput):
             trace_home = get_profile_dir(profile)
         bound_text_id = getattr(self.adapter, '_voice_text_channels', {}).get(self.guild_id)
         transcript_client = getattr(self.adapter, '_client', None)
-        trace_started = datetime.now(timezone.utc).isoformat()
+        trace_started = datetime.now(UTC).isoformat()
         trace_clock = loop.time()
         trace_events = []
-        caption_cursor = SettledCaptionCursor()
         transcript_post = None
-        last_caption_scan = (0, 0)
 
         def trace(kind, **fields):
             trace_events.append({'type': kind, 'elapsed_ms': round((loop.time() - trace_clock) * 1000), **fields})
 
-        async def post_exchange(batch):
+        captions = None
+        if transcript_client is not None and bound_text_id:
+            settings = (await asyncio.to_thread(load_gateway_config)).streaming
+            captions = LiveCaptions(transcript_client, self.guild_id, bound_text_id, self.owner,
+                                    config=settings, caller_emoji=self.caption_emoji,
+                                    is_current=lambda: self.current() and not self.stop_requested.is_set(),
+                                    on_post=lambda msg: trace('transcript_posted', message_id=msg.id))
+
+        async def post_idle_notice(kind, content, *, still_relevant=lambda: True):
             try:
-                async with asyncio.timeout(3):
-                    posted = await publish_voice_transcript(
-                        transcript_client, self.guild_id, bound_text_id, self.owner, batch,
-                        is_current=lambda: self.current() and not self.stop_requested.is_set(),
+                async with asyncio.timeout(2):
+                    posted = await send_bound_voice_text(
+                        transcript_client, self.guild_id, bound_text_id, self.owner, content,
+                        is_current=lambda: self.current() and not self.stop_requested.is_set() and still_relevant(),
                     )
                 if posted is not None:
-                    trace('transcript_posted', message_id=posted.id)
+                    trace(kind, message_id=posted.id)
             except Exception as exc:
-                log.warning('Discord voice transcript not confirmed (%s)', type(exc).__name__)
+                log.warning('Discord voice idle notice not confirmed (%s)', type(exc).__name__)
+
+        async def pump_captions(writer):
+            while writer.is_current() and not writer.disabled:
+                now = loop.time()
+                if writer.ready(now):
+                    try:
+                        async with asyncio.timeout(3):
+                            await writer.flush(now)
+                    except Exception as exc:
+                        # Never resend an ambiguous POST or replace a missing edit target.
+                        writer.disabled = True
+                        log.warning('Discord voice transcript not confirmed (%s)', type(exc).__name__)
+                await asyncio.sleep(.05)
 
         opened = None
         clean = False
+        idle_expired = work_expired = False
+        mic_overrun = False
+        socket_lost = False
+        allow_reset = False
+        recovering = last_reset is not None
+        retry_notice = None
+        started = asyncio.Event()
+        woke = standby is not None and standby.task is not None
+        recovered_input_seen = not (recovering or woke)
+        allow_provider_retry = False
+        idle_timer = VoiceIdleTimer(loop.time(), idle_seconds=IDLE_SECONDS,
+                                    warning_seconds=IDLE_WARNING_SECONDS, work_seconds=DELEGATED_VOICE_LIMIT_SECONDS)
+        idle_warning_post = None
         close_ack = asyncio.Event()
         closing = False
         seen_delegations = set()
         delegates = set()
-        superseded_requests = set()
+        followup_running = False
+        self._consult_input.clear()
         last_input = 0.0
         consumed_through = -1
-        omit_consult_audio = False
         reply_since_input = ''
         promise_version = 0
-        recovered_input = None
-        recovered_wire = None
         commentary = LiveCommentaryQueue()
         reply_stream = ReplySpeechStream()
         append_number = 0
@@ -429,6 +526,7 @@ class FoundryInput(ChainedInput):
         last_output_pcm = float('-inf')
         last_input_words = float('-inf')
         speech_started = last_mic = float('-inf')
+        card_mic_through = float('-inf')
         input_run_ms = 0
         held_at = None
         cut = False
@@ -441,13 +539,11 @@ class FoundryInput(ChainedInput):
                 if dropped is not None:
                     cut = True
                     audible_until = packet_through  # Discarded audio cannot hold a caption open.
-                    self.captions.discard()
                     reply_stream.reset()
                     trace('playback_cut', sent_frames=dropped[0], discarded_bytes=dropped[1])
-                    submit_caption()
 
         def listen_for_talkover(pcm, now):
-            nonlocal input_run_ms, held_at, speech_started, last_mic, last_caller_activity, warned
+            nonlocal input_run_ms, held_at, speech_started, last_mic
             # Center each 20 ms window so a PCM DC offset isn't treated as speech.
             samples = np.frombuffer(pcm, dtype='<i2').astype(np.float32)
             for start in range(0, len(samples) - 479, 480):
@@ -461,8 +557,7 @@ class FoundryInput(ChainedInput):
                 last_mic = now
                 input_run_ms += 20
                 if input_run_ms >= 60:
-                    last_caller_activity = now
-                    warned = False
+                    idle_timer.caller_activity(now)
             if (held_at is None and input_run_ms >= 60 and child.sent_frames
                     and (mixer.speech_active or child.buffered_bytes)
                     and mixer.hold_reserved_speech(child)):
@@ -476,7 +571,26 @@ class FoundryInput(ChainedInput):
         try:
             async with connect(self.url, additional_headers={'api-key': key},
                                                       open_timeout=6, close_timeout=1) as ws:
+                pending = bytearray()
+
+                def mic_queue_full():
+                    # Check before delegating too: an awaited write can delay the
+                    # paced loop while TCP reader tasks and Discord capture run on.
+                    return len(pending) + self.receiver.chained_backlog_bytes(self.owner) // 4 > 48_000
+
+                def discard_overflow():
+                    nonlocal closing, mic_overrun, allow_reset
+                    mic_overrun = closing = True
+                    allow_reset = last_reset is None or loop.time() - last_reset >= 30
+                    self.receiver.update_capture_grants(frozenset())
+                    mixer.stop_speech(child)
+                    for worker in tuple(delegates):
+                        worker.cancel()
+                    trace('input_overrun')
+
                 async def send(kind, **fields):
+                    # Send whole WebSocket messages, without a control lock that
+                    # would keep the mic pump waiting behind a slow control write.
                     async with asyncio.timeout(6):
                         await ws.send(json.dumps({'type': kind, **fields}))
 
@@ -486,12 +600,13 @@ class FoundryInput(ChainedInput):
                         deferred_speech.extend(items)
                         return
                     for delegation_id, reply in items:
-                        if closing or self.stop_requested.is_set() or not self._speaker_allowed(self.owner):
-                            return
-                        append_number += 1
-                        await send('session.commentary.append', event_id=f'commentary-{append_number}',
-                                   delegation_id=delegation_id, content=reply)
-                        trace('commentary_sent', delegation_id=delegation_id, content=reply)
+                        for frame in _commentary_frames(reply):
+                            if closing or self.stop_requested.is_set() or not self._speaker_allowed(self.owner):
+                                return
+                            append_number += 1
+                            await send('session.commentary.append', event_id=f'commentary-{append_number}',
+                                       delegation_id=delegation_id, content=frame)
+                            trace('commentary_sent', delegation_id=delegation_id, content=frame)
 
                 async def flush_updates():
                     nonlocal append_number, last_task_note
@@ -500,8 +615,7 @@ class FoundryInput(ChainedInput):
                         if (owner is not self.pending_turn or active_progress is None
                                 or owner[0] != self._capture_generation() or not self._speaker_allowed(self.owner)):
                             continue
-                        delegation_id, recovered, _, _ = active_progress
-                        wire = recovered_wire if recovered else delegation_id
+                        wire = active_progress
                         if kind == 'commentary':
                             await speak(commentary.say(wire, content, loop.time()))
                         elif kind == 'reply_boundary':
@@ -516,34 +630,36 @@ class FoundryInput(ChainedInput):
                                        delegation_id=wire, content=content)
                             trace('thinking_sent', delegation_id=wire, content=content)
 
-                async def answer_delegation(delegation_id, offset_ms, *, recovered=False):
-                    nonlocal consumed_through, active_progress, last_task_note, append_number, style_ack, omit_consult_audio
+                async def answer_delegation(delegation_id, offset_ms, *, parent_at_event):
+                    nonlocal consumed_through, active_progress, last_task_note, append_number, style_ack
+                    nonlocal card_mic_through, followup_running
                     # Like Desktop, hold for trailing transcript fragments, with a hard ceiling.
-                    if not recovered:
-                        deadline = loop.time() + 4
-                        await asyncio.sleep(0.3)
-                        while loop.time() < deadline and loop.time() - last_input < 0.65:
-                            await asyncio.sleep(0.05)
+                    deadline = loop.time() + 4
+                    await asyncio.sleep(0.3)
+                    while loop.time() < deadline and loop.time() - last_input < 0.65:
+                        await asyncio.sleep(0.05)
                     generation = self._capture_generation()
-                    if not generation or self.stop_requested.is_set() or not self._speaker_allowed(self.owner):
+                    if (closing or not generation or self.stop_requested.is_set()
+                            or not self._speaker_allowed(self.owner) or mic_queue_full()):
                         return
                     fragments = [part for part in self.transcripts['input'] if part[1] > consumed_through]
+                    selected = _delegation_fragments(fragments, offset_ms)
                     request = delegation_request(fragments, offset_ms)
-                    if request:
-                        for part in _delegation_fragments(fragments, offset_ms):
-                            trace('dialogue_omit', side='input', fragment=part)
                     if not request:
                         log.debug('Foundry delegation did not match (offset=%d input_end=%s)',
                                   offset_ms, max((end for _, end, _ in fragments), default=None))
                     callback = getattr(self.adapter, '_voice_input_callback', None)
                     reply = 'I didn’t get a complete request. Could you say that again?'
                     pending = self.pending_turn
+                    parent = next((self._consult_input[part] for part in reversed(selected)
+                                   if part in self._consult_input), parent_at_event)
+                    if request and parent is not pending:
+                        consumed_through = max(consumed_through, selected[-1][1])
+                        return  # A delayed follow-up must not become a fresh request.
                     phrase = (request or '').casefold().replace('’', "'").strip(' .?!')
                     style = _VOICE_STYLE.get(phrase.removeprefix('please ').removesuffix(' please').rstrip(','))
                     if style:
                         consumed_through = max(end for _, end, _ in fragments if end <= offset_ms + 250)
-                        if recovered:
-                            return
                         append_number += 1
                         style_ack = f'voice-style-{append_number}'
                         await send('session.instructions.append', event_id=style_ack,
@@ -553,23 +669,27 @@ class FoundryInput(ChainedInput):
                         consumed_through = max(end for _, end, _ in fragments if end <= offset_ms + 250)
                         trace('spoken_stop', delegation_id=delegation_id)
                         return  # Speech control is not a Hermes request or task cancellation.
-                    approval = self.approval_card
-                    if request and approval is not None and approval[0] is pending and approval[1].is_pending():
+                    live_turn = pending is not None and pending[0] == generation and not pending[2].done()
+                    if request and live_turn:
+                        for kind in ('approval', 'clarify'):
+                            attr = f'{kind}_card'
+                            bound = getattr(self, attr)
+                            if bound is None or bound[0] is not pending or not bound[1].is_pending():
+                                continue
+                            _, card, armed_at = bound
+                            consumed_through = max(end for _, end, _ in fragments if end <= offset_ms + 250)
+                            # Do not let a provider-only transcript borrow speech from before
+                            # the card was posted, or from a previous answer attempt.
+                            if (max(armed_at, card_mic_through) < speech_started
+                                    and loop.time() - last_mic < 4):
+                                card_mic_through = speech_started
+                                if card.answer(request):
+                                    setattr(self, attr, None)
+                                    trace(f'spoken_{kind}_answered')
+                            return  # Unbound speech must not replace the waiting consult.
+                    if request and is_spoken_card_reply(request):
                         consumed_through = max(end for _, end, _ in fragments if end <= offset_ms + 250)
-                        if not recovered and loop.time() - last_mic < 4 and approval[1].answer(request):
-                            self.approval_card = None
-                            trace('spoken_approval_answered')
-                        return
-                    if phrase.startswith(('approve once ', 'deny ')):
-                        consumed_through = max(end for _, end, _ in fragments if end <= offset_ms + 250)
-                        return  # Expired approval tokens must never become prompts or tool requests.
-                    card = self.clarify_card
-                    if request and card is not None and card[0] is pending and card[1].is_pending():
-                        consumed_through = max(end for _, end, _ in fragments if end <= offset_ms + 250)
-                        if not recovered and card[1].answer(request):
-                            self.clarify_card = None
-                            trace('spoken_clarify_answered')
-                        return  # Unbound speech must not replace the waiting consult.
+                        return  # Expired/used card responses must not become tool requests.
                     if (pending is not None and not pending[2].done() and pending[0] == generation
                             and active_progress is not None and request
                             and request.casefold().replace('’', "'").strip(' .?!') in _PROGRESS_ASIDES):
@@ -578,49 +698,48 @@ class FoundryInput(ChainedInput):
                         # The result might have completed during a write. Never let a status
                         # aside replace it or append to a newer request.
                         if self.pending_turn is pending and not pending[2].done() and active_progress is not None:
-                            active_id, active_recovered, _, _ = active_progress
-                            wire = recovered_wire if active_recovered else active_id
+                            wire = active_progress
                             status = 'Hermes is still working.'
                             if last_task_note:
                                 status += ' ' + last_task_note
                             trace('progress_aside', delegation_id=delegation_id)
                             await speak(commentary.say(wire, status, loop.time()))
                         return
-                    if pending is not None and phrase.startswith(('quick side question', 'quick aside', 'side question')):
-                        consumed_through = max(end for _, end, _ in fragments if end <= offset_ms + 250)
-                        await speak(commentary.say(delegation_id,
-                            'Hermes is still on the original task. I can check that side question once it finishes.', loop.time()))
-                        return
-                    if pending is not None and request and _CORRECTION.match(request):
-                        reply = 'I’m still working on the previous request.'
-                        steer = getattr(self.adapter, '_foundry_steer_callback', None)
-                        if (not recovered and not pending[2].done() and pending[0] == generation
-                                and callable(steer) and steer(self.guild_id, self.owner, generation, pending[1], request)):
-                            consumed_through = max(end for _, end, _ in fragments if end <= offset_ms + 250)
-                            reply = 'Got it. I’ve passed the correction to Hermes.'
-                        await speak(commentary.say(delegation_id, reply, loop.time()))
+                    if pending is not None and request:
+                        consumed_through = max(consumed_through, selected[-1][1])
+                        if not live_turn or followup_running:
+                            return
+                        if request.startswith('/'):
+                            await speak(commentary.say(delegation_id, 'Slash commands are only available in text.', loop.time()))
+                            return
+                        route = getattr(self.adapter, '_foundry_followup_callback', None)
+
+                        def is_current():
+                            return (not closing and not self.stop_requested.is_set() and self.pending_turn is pending
+                                    and not pending[2].done() and generation == self._capture_generation()
+                                    and self._speaker_allowed(self.owner)
+                                    and not any(card and card[0] is pending and card[1].is_pending()
+                                                for card in (self.approval_card, self.clarify_card)))
+
+                        followup_running = True
+                        try:
+                            reply = await route(self.guild_id, self.owner, generation, pending[1], request,
+                                                is_current=is_current) if callable(route) else None
+                            if reply and is_current():
+                                await speak(commentary.say(delegation_id, reply, loop.time()))
+                        finally:
+                            followup_running = False
                         return
                     if (request and request.casefold().strip(' .?!') not in {'stop', 'cancel', 'never mind'}
-                            and request not in superseded_requests and not request.startswith('/') and callback
-                            and (pending is None or (not recovered and request != pending[1]))):
-                        if pending is not None:
-                            # The gateway applies its normal busy policy to the new turn. The old
-                            # result must not be spoken even if that turn still finishes in text.
-                            superseded_requests.add(pending[1])
-                            pending[2].cancel()
-                            trace('hermes_request_superseded', delegation_id=delegation_id)
+                            and not request.startswith('/') and callback and pending is None):
                         deferred_speech.clear()
                         commentary.keep_only(delegation_id)
                         reply_stream.reset()
                         consumed_through = max(end for _, end, _ in fragments if end <= offset_ms + 250)
                         result = loop.create_future()
                         owned = self.pending_turn = (generation, request, result)
-                        self.context_before = _delegation_fragments(fragments, offset_ms)[0][0]
-                        omit_consult_audio = True
-                        for part in self.transcripts['output']:
-                            if part[0] >= consumed_through:
-                                trace('dialogue_omit', side='output', fragment=part)
-                        active_progress = (delegation_id, recovered, loop.time(), 0.0)
+                        self.context_before = selected[0][0]
+                        active_progress = delegation_id
                         last_task_note = ''
                         try:
                             await callback(self.guild_id, self.owner, request, consult=True,
@@ -640,7 +759,7 @@ class FoundryInput(ChainedInput):
                     elif pending is not None:
                         reply = 'I’m still working on the previous request.'
                     if reply:
-                        await speak(commentary.say(recovered_wire if recovered else delegation_id, reply, loop.time()))
+                        await speak(commentary.say(delegation_id, reply, loop.time()))
 
                 def delegation_done(task):
                     delegates.discard(task)
@@ -652,25 +771,27 @@ class FoundryInput(ChainedInput):
                     delegates.add(worker)
                     worker.add_done_callback(delegation_done)
 
-                async def recover_promise(version):
-                    nonlocal recovered_input, recovered_wire
+                def looks_like_work_promise():
+                    spoken = ' '.join(reply_since_input.replace('’', "'").split())
+                    return (len(spoken.split()) <= 16 and not any(c in spoken.rstrip('.!') for c in '?.!:')
+                            and bool(_WORK_PROMISE.match(spoken)))
+
+                async def cue_missing_delegation(version):
                     await asyncio.sleep(PROMISE_QUIET)
                     if version != promise_version or self.pending_turn is not None:
                         return
-                    spoken = ' '.join(reply_since_input.replace('’', "'").split())
-                    if (len(spoken.split()) > 16 or any(c in spoken.rstrip('.!') for c in '?.!:')
-                            or not _WORK_PROMISE.match(spoken)):
+                    if not looks_like_work_promise():
                         return
                     end = max((b for _, b, _ in self.transcripts['input']), default=-1)
                     if end <= consumed_through or loop.time() - last_input > 12:
                         return
-                    recovered_input, recovered_wire = last_input, None
-                    await answer_delegation(None, end, recovered=True)
+                    # The assistant's words can justify a retry cue, never admitting work.
+                    await speak(commentary.say(None, 'I didn’t get a handoff. Could you say that again?', loop.time()))
 
                 async def receive():
-                    nonlocal last_input, last_mouth, reply_since_input, promise_version, recovered_wire
-                    nonlocal last_output_pcm, last_input_words, style_ack, queued_bytes, timed_chunks, output_chunks
-                    nonlocal omit_consult_audio, audible_until
+                    nonlocal last_input, last_mouth, reply_since_input, promise_version
+                    nonlocal last_output_pcm, last_input_words, style_ack, queued_bytes
+                    nonlocal audible_until
                     async for raw in ws:
                         event = json.loads(raw)
                         kind = event['type']
@@ -679,7 +800,15 @@ class FoundryInput(ChainedInput):
                             return
                         if closing or self.stop_requested.is_set() or not self.current():
                             continue
+                        if not recovered_input_seen and (
+                                kind in ('session.input_transcript.delta', 'session.delegation.created')
+                                or not allow_provider_retry and kind in (
+                                    'session.output_audio.delta', 'session.output_transcript.delta')):
+                            # A new provider may greet from seeded history. Keep it quiet
+                            # until we explicitly request retry speech or receive fresh input.
+                            continue
                         if kind == 'session.started':
+                            started.set()
                             self.ready.set()
                         elif kind == 'session.instructions.appended':
                             if style_ack is not None and event.get('client_event_id') == style_ack:
@@ -687,9 +816,6 @@ class FoundryInput(ChainedInput):
                                 style_ack = None
                         elif kind == 'session.output_audio.delta':
                             audio = base64.b64decode(event['delta'], validate=True)
-                            output_chunks += 1
-                            if type(event.get('start_ms')) is int and type(event.get('end_ms')) is int:
-                                timed_chunks += 1
                             if len(audio) % 2 or len(audio) * 4 > PLAYOUT_WINDOW:
                                 raise BridgeFailure('invalid_output_chunk')
                             self.received_audio += len(audio)
@@ -716,7 +842,6 @@ class FoundryInput(ChainedInput):
                                 continue
                             pcm = upsample_24k_mono_to_48k_stereo(audio)
                             end = queued_bytes + len(pcm)
-                            self.captions.feed(queued_bytes, end, event.get('start_ms'), event.get('end_ms'))
                             queued_bytes = end
                             child.feed(pcm)
                             if audible:
@@ -728,10 +853,11 @@ class FoundryInput(ChainedInput):
                             fragment = (event['start_ms'], event['end_ms'], event['delta'])
                             self.transcripts[side].append(fragment)
                             trace(side, fragment=fragment)
+                            if captions is not None:
+                                captions.append(side, *fragment)
                             if side == 'input':
-                                if (self.pending_turn is None and fragment[0] > consumed_through
-                                        and loop.time() - last_input >= .65 and fragment[2].strip()):
-                                    omit_consult_audio = False
+                                if self.pending_turn is not None:
+                                    self._consult_input[fragment] = self.pending_turn
                                 last_input = loop.time()
                                 if fragment[2].strip():
                                     last_input_words = last_input
@@ -739,14 +865,13 @@ class FoundryInput(ChainedInput):
                                 reply_since_input = ''
                                 promise_version += 1
                             else:
-                                if omit_consult_audio:
-                                    trace('dialogue_omit', side='output', fragment=fragment)
                                 last_mouth = loop.time()
                                 commentary.voice_heard(last_mouth)
                                 reply_since_input += event['delta']
                                 promise_version += 1
-                                # New fragments invalidate a sleeping check without cancelling any turn.
-                                spawn(recover_promise(promise_version))
+                                # Casual fragments must not look like pending backend work.
+                                if looks_like_work_promise():
+                                    spawn(cue_missing_delegation(promise_version))
                         elif kind == 'session.delegation.created':
                             delegation = event.get('delegation') or {}
                             delegation_id = delegation.get('id')
@@ -757,11 +882,7 @@ class FoundryInput(ChainedInput):
                                     and type(event.get('offset_ms')) is int):
                                 seen_delegations.add(delegation_id)
                                 promise_version += 1
-                                if recovered_input == last_input:
-                                    recovered_wire = delegation_id  # Same request; never run it twice.
-                                    log.debug('Foundry late delegation joined recovered request')
-                                    continue
-                                spawn(answer_delegation(delegation_id, event['offset_ms']))
+                                spawn(answer_delegation(delegation_id, event['offset_ms'], parent_at_event=self.pending_turn))
                         elif kind in ('error', 'session.error'):
                             raise BridgeFailure('provider_error_event')
 
@@ -780,32 +901,88 @@ class FoundryInput(ChainedInput):
                         log.info('Foundry text seed unavailable (%s)', type(exc).__name__)
                 if not self._speaker_allowed(self.owner):
                     raise BridgeFailure('call_changed_before_start')
+                instructions = INSTRUCTIONS
+                if recovering:
+                    instructions += (
+                        '\n\nThe previous microphone turn was interrupted and discarded. '
+                        'Until the caller speaks again, do not answer or resume anything from the history. '
+                        'Your first spoken response should only ask the caller to repeat what they just said. '
+                        'After they speak again, answer the new request normally using the conversation context.'
+                    )
                 await send('session.start', event_id='start', session={
-                    'model': self.deployment, 'instructions': INSTRUCTIONS,
+                    'model': self.deployment, 'instructions': instructions,
                     'audio': {'output': {'voice': voice or 'marin'}}, 'delegation': {'type': 'client'},
                     **({'input': history} if history else {}),
                 })
                 trace('history_seeded', message_count=len(history))
                 reader = asyncio.create_task(receive())
-                pending = bytearray()
-                capture = None
-                try:
-                    async with asyncio.timeout(6):
-                        while not self.ready.is_set() and not reader.done():
-                            await asyncio.sleep(0.02)
-                    if reader.done():
-                        await reader
-                        return
-                    self._refresh_grants()
-                    opened = loop.time()
-                    tick = opened
-                    last_caller_activity = opened
-                    warned = False
-                    while self.current() and not self.stop_requested.is_set() and not reader.done():
+                if captions is not None:
+                    transcript_post = asyncio.create_task(pump_captions(captions))
+                recovered_mic = asyncio.Event()
+                wake_retry_wait = False
+                pumps = ()
+
+                async def pump_mic():
+                    nonlocal recovered_input_seen, wake_retry_wait
+                    capture = None
+                    if woke and standby is not None:
+                        pre_roll, capture, wake_retry_wait = await standby.finish(take=True)
+                        pending.extend(pre_roll)
+                    tick = loop.time()
+                    quiet_since = tick if recovering or wake_retry_wait else None
+                    while self.current() and not self.stop_requested.is_set() and not closing:
                         self._refresh_grants()
                         now = loop.time()
-                        if now - last_caption_packet >= .65:
-                            submit_caption()
+                        if quiet_since is None and mic_queue_full():
+                            discard_overflow()
+                            break
+                        epoch, pause, frames = self.receiver.poll_chained_pcm()
+                        for frame in frames:
+                            if not self._current((self.capture_generation, epoch, pause), frame):
+                                continue
+                            if quiet_since is not None:
+                                if frame.pcm is None or any(frame.pcm):
+                                    quiet_since = now
+                                continue  # Discard the tail of the interrupted utterance.
+                            if frame.pcm:
+                                incoming = (epoch, pause, frame.ssrc, frame.user_id)
+                                if woke and pending and capture != incoming:
+                                    pending.clear()
+                                if len(pending) + len(frame.pcm) // 4 > 48_000:
+                                    discard_overflow()
+                                    break
+                                pcm = to_foundry(frame.pcm)
+                                listen_for_talkover(pcm, now)
+                                pending.extend(pcm)
+                                capture = incoming
+                            elif frame.pcm is None:
+                                pending.clear()
+                        if mic_overrun:
+                            break
+                        if quiet_since is not None and now - quiet_since >= .35:
+                            quiet_since = None
+                            recovered_mic.set()
+                        if pending and (capture is None or not self._speaker_allowed(self.owner)
+                                        or (woke and self._caller_muted() is not False)
+                                        or not self.receiver.stream_is_current(*capture)):
+                            pending.clear()
+                        payload = bytes(pending[:len(SILENCE)])
+                        del pending[:len(SILENCE)]
+                        if not self.current():
+                            break
+                        if not recovered_input_seen and (voiced_frame(payload) if woke and payload else any(payload)):
+                            recovered_input_seen = True
+                        await send('session.input_audio.append', audio=base64.b64encode(
+                            payload.ljust(len(SILENCE), b'\x00')).decode('ascii'))
+                        tick = next_mic_tick(tick, loop.time())
+                        await asyncio.sleep(max(0, tick - loop.time()))
+
+                async def pump_control():
+                    nonlocal held_at, cut, input_run_ms, retry_notice, idle_warning_post
+                    nonlocal idle_expired, work_expired
+                    nonlocal allow_provider_retry, closing
+                    while self.current() and not self.stop_requested.is_set() and not closing:
+                        now = loop.time()
                         if held_at is not None and (
                             (not cut and (now - held_at >= 2.0
                                          or (now - held_at >= 1.35 and now - last_mic >= .3)))
@@ -822,62 +999,77 @@ class FoundryInput(ChainedInput):
                         if held_at is None:
                             await speak(commentary.poll(now, utterance_pending=now < last_input + 0.65))
                         await flush_updates()
-                        if held_at is None and active_progress is not None and self.pending_turn and not self.pending_turn[2].done():
-                            delegation_id, recovered, started, last_progress = active_progress
-                            if (now >= max(started, last_input, last_mouth) + FIRST_PROGRESS_SECONDS
-                                    and (not last_progress or now >= last_progress + REPEAT_PROGRESS_SECONDS)
-                                    and self._speaker_allowed(self.owner)):
-                                active_progress = (delegation_id, recovered, started, now)
-                                append_number += 1
-                                await send('session.thinking.append', event_id=f'progress-{append_number}',
-                                           delegation_id=recovered_wire if recovered else delegation_id,
-                                           content='The user’s task is still running. Say in one short sentence '
-                                           'that you are still working on it. Do not guess the result or call a tool.')
-                        epoch, pause, frames = self.receiver.poll_chained_pcm()
-                        for frame in frames:
-                            if frame.pcm and self._current((self.capture_generation, epoch, pause), frame):
-                                if len(pending) + len(frame.pcm) // 4 > 48_000:
-                                    raise BridgeFailure('input_overrun')
-                                pcm = to_foundry(frame.pcm)
-                                listen_for_talkover(pcm, now)
-                                pending.extend(pcm)
-                                capture = (epoch, pause, frame.ssrc, frame.user_id)
-                            elif frame.pcm is None:
-                                pending.clear()
-                        idle = now - last_caller_activity
-                        if idle >= IDLE_SECONDS:
-                            trace('idle_timeout')
+                        if started.is_set() and recovered_mic.is_set() and retry_notice is None:
+                            repeat = 'I missed part of that. Could you repeat it?'
+                            if closing or self.stop_requested.is_set() or not self._speaker_allowed(self.owner):
+                                return
+                            retry_notice = asyncio.create_task(post_idle_notice('mic_retry_posted', repeat))
+                            allow_provider_retry = True
+                            await send('session.commentary.append', event_id='mic-retry',
+                                       delegation_id=None, content=repeat)
+                            trace('mic_retry_requested')
+                        # Only work owned by this voice call can suspend its idle timer.
+                        # The legacy idle policy waits for delegated work and its reply.
+                        draining_reply = idle_timer.busy_since is not None and (
+                            commentary.has_pending_audio or deferred_speech
+                            or (standby is None and packet_through < audible_until)
+                        )
+                        # Standby also waits for a casual answer, or a retry cue following a damaged
+                        # wake. A sub-frame tail alone cannot keep an otherwise idle socket open.
+                        standby_busy = standby is not None and (
+                            (wake_retry_wait and retry_notice is None) or held_at is not None
+                            or now - max(last_mouth, last_input_words, last_mic) < .75
+                            or (packet_through < audible_until and child.buffered_bytes >= 3840)
+                        )
+                        idle_action = idle_timer.check(
+                            now, busy=bool(delegates or self.pending_turn is not None or draining_reply or standby_busy),
+                        )
+                        if idle_action == 'work_timeout':
+                            work_expired = True
+                            trace('voice_work_timeout')
                             break
-                        if not warned and idle >= IDLE_SECONDS - IDLE_WARNING_SECONDS:
-                            warned = True
-                            await speak(commentary.say(None, 'The call will end soon due to inactivity. '
-                                                       'Speak to stay connected.', now))
-                        if pending and (capture is None or not self._speaker_allowed(self.owner)
-                                        or not self.receiver.stream_is_current(*capture)):
-                            pending.clear()
-                        transcript_lengths = (len(self.transcripts['input']), len(self.transcripts['output']))
-                        if (transcript_client is not None and transcript_lengths != last_caption_scan
-                                and (transcript_post is None or transcript_post.done())
-                                and (caption_task is None or caption_task.done())
-                                and not delegates and self.pending_turn is None
-                                and held_at is None and packet_through >= audible_until
-                                and now - max(last_input, last_input_words, last_mic,
-                                              last_mouth, last_output_pcm, last_caption_packet) >= 1.0):
-                            last_caption_scan = transcript_lengths
-                            confirmed = self.captions.eligible(self.transcripts['output'])
-                            batch = caption_cursor.take(trace_events, confirmed, quiet=True, skip_unverified=True)
-                            if batch:
-                                transcript_post = asyncio.create_task(post_exchange(batch))
-                        payload = bytes(pending[:len(SILENCE)])
-                        del pending[:len(SILENCE)]
-                        if not self.current():
+                        if idle_action == 'idle_timeout':
+                            idle_expired = True
+                            if standby is not None:
+                                closing = True
+                                standby.arm()
+                            trace('standby_idle' if standby is not None else 'idle_timeout')
                             break
-                        await send('session.input_audio.append', audio=base64.b64encode(
-                            payload.ljust(len(SILENCE), b'\x00')).decode('ascii'))
-                        tick = max(tick + 0.02, loop.time())
-                        await asyncio.sleep(max(0, tick - loop.time()))
+                        if idle_action == 'warn' and not self.standby_enabled:
+                            seconds = round(IDLE_WARNING_SECONDS)
+                            unit = 'second' if seconds == 1 else 'seconds'
+                            idle_warning_post = asyncio.create_task(post_idle_notice(
+                                'idle_warning_posted', f'Voice will disconnect in about {seconds} {unit} due to inactivity. '
+                                'Speak to stay connected.', still_relevant=lambda: (
+                                    idle_timer.warning_current and not idle_expired
+                                    and not delegates and self.pending_turn is None
+                                ),
+                            ))
+                        await asyncio.sleep(.02)
+
+                try:
+                    async with asyncio.timeout(6):
+                        while not started.is_set() and not reader.done() and not self.stop_requested.is_set():
+                            await asyncio.sleep(0.02)
                     if reader.done():
                         await reader
+                        return
+                    opened = loop.time()
+                    idle_timer.caller_activity(opened)
+                    pumps = (asyncio.create_task(pump_mic()), asyncio.create_task(pump_control()))
+                    done, _ = await asyncio.wait((*pumps, reader), return_when=asyncio.FIRST_COMPLETED)
+                    closing = True  # Fence late provider events before awaiting task cleanup.
+                    for task in pumps:
+                        if task not in done:
+                            task.cancel()
+                    await asyncio.gather(*pumps, return_exceptions=True)
+                    for task in pumps:
+                        if task in done:
+                            await task
+                    if reader.done():
+                        await reader
+                        if not close_ack.is_set() and self.current() and not self.stop_requested.is_set():
+                            raise BridgeFailure('socket_eof')
                     else:
                         closing = True
                         await send('session.close', event_id='close')
@@ -887,6 +1079,13 @@ class FoundryInput(ChainedInput):
                             pass
                     clean = close_ack.is_set()
                 finally:
+                    closing = True
+                    if transcript_post is not None:
+                        transcript_post.cancel()
+                        await asyncio.gather(transcript_post, return_exceptions=True)
+                    for task in pumps:
+                        task.cancel()
+                    await asyncio.gather(*pumps, return_exceptions=True)
                     reader.cancel()
                     await asyncio.gather(reader, return_exceptions=True)
                     pending_delegates = tuple(delegates)
@@ -894,6 +1093,16 @@ class FoundryInput(ChainedInput):
                         worker.cancel()
                     await asyncio.gather(*pending_delegates, return_exceptions=True)
         except Exception as exc:
+            if started.is_set() and not (mic_overrun or idle_expired or work_expired
+                                         or self.stop_requested.is_set()) and self.current():
+                if isinstance(exc, ConnectionClosed):
+                    socket_lost = exc.rcvd is None or exc.rcvd.code in (1000, 1001, 1011, 1012, 1013, 1014)
+                else:
+                    socket_lost = (isinstance(exc, (TimeoutError, OSError))
+                                   or isinstance(exc, BridgeFailure) and str(exc) == 'socket_eof')
+                if socket_lost:
+                    allow_reset = last_reset is None or loop.time() - last_reset >= 30
+                    trace('provider_transport_lost')
             log.warning('Discord Azure GPT-Live ended (reason=%s queued_pcm=%d)',
                         str(exc) if isinstance(exc, BridgeFailure) else type(exc).__name__, child.buffered_bytes)
             if not self.ready.is_set():
@@ -901,21 +1110,30 @@ class FoundryInput(ChainedInput):
         finally:
             commentary.dispose()
             mixer.stop_speech(child)
-            self.receiver.update_capture_grants(frozenset())
-            if transcript_post is not None and not transcript_post.done():
-                transcript_post.cancel()
-                await asyncio.gather(transcript_post, return_exceptions=True)
-            submit_caption()
-            if caption_task is not None:
-                try:
-                    await asyncio.wait_for(caption_task, 1.5)
-                except TimeoutError:
-                    pass
+            if not (idle_expired and standby is not None):
+                self.receiver.update_capture_grants(frozenset())
+            if idle_warning_post is not None and not idle_warning_post.done():
+                idle_warning_post.cancel()
+                await asyncio.gather(idle_warning_post, return_exceptions=True)
+            if idle_expired and not self.standby_enabled:
+                await post_idle_notice('idle_disconnect_posted', 'Voice disconnected due to inactivity.')
+            elif work_expired:
+                await post_idle_notice('work_timeout_posted',
+                                       'Voice disconnected after waiting too long for a reply. Check this thread for updates.')
+            elif (mic_overrun and not allow_reset) or (recovering and not started.is_set()):
+                await post_idle_notice('mic_overrun_posted',
+                                       'Voice couldn’t recover. Use /voice join to reconnect.')
+            elif socket_lost and not allow_reset:
+                await post_idle_notice('provider_disconnect_posted',
+                                       'Voice lost the provider connection again. Use /voice join to reconnect.')
+            elif (started.is_set() and not idle_expired and not allow_reset
+                  and self.current() and not self.stop_requested.is_set()):
+                await post_idle_notice('provider_disconnect_posted',
+                                       'The voice session ended. Use /voice join to reconnect.')
+            if retry_notice is not None and not retry_notice.done():
+                retry_notice.cancel()
+                await asyncio.gather(retry_notice, return_exceptions=True)
             if trace_events:
-                trace('caption_clock', total_chunks=output_chunks, timed_chunks=timed_chunks,
-                      local_attempts=caption_attempts, local_decoded=caption_decoded)
-                for fragment in self.captions.eligible(self.transcripts['output']):
-                    trace('settled_output', fragment=fragment)
                 try:
                     await asyncio.to_thread(_save_voice_trace, trace_home, trace_started, trace_events, clean, self.deployment)
                 except (OSError, ValueError, TypeError) as exc:
@@ -923,3 +1141,7 @@ class FoundryInput(ChainedInput):
             log.info('Discord Azure GPT-Live finished: opened=%s clean=%s PCM=%d transcript_fragments=%d/%d',
                      opened is not None, clean, self.received_audio, len(self.transcripts['input']),
                      len(self.transcripts['output']))
+        if idle_expired and standby is not None:
+            return 'standby'
+        if (mic_overrun or socket_lost) and allow_reset:
+            return 'recover'

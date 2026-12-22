@@ -30,12 +30,14 @@ from discord.voice_state import VoiceConnectionState
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["answer", "slow-tool", "early-tool", "failed-send", "late-send", "two-tools-stall", "foundry-two-tools"])
+@pytest.mark.parametrize("mode", ["answer", "slow-tool", "early-tool", "failed-send", "late-send",
+                                   "two-tools-stall", "foundry-two-tools", "foundry-answer"])
 async def test_spoken_packet_precedes_model_completion(setup, monkeypatch, tmp_path, mode):
-    pre_tool = mode != "answer"
+    pre_tool = mode not in ("answer", "foundry-answer")
     (get_hermes_home() / "config.yaml").write_text(
         "discord:\n  voice_fx:\n    committed_reply_playout: true\n"
         "    spoken_turn_streaming: true\n    lead_silence_ms: 0\n"
+        "auxiliary:\n  title_generation:\n    enabled: false\n"
     )
     adapter, peer, event = setup(runtime_config=True)
     vm = _voice_mixer_module()
@@ -100,15 +102,16 @@ async def test_spoken_packet_precedes_model_completion(setup, monkeypatch, tmp_p
     turn = TurnRunner(runner, ctx)
     monkeypatch.setattr(turn, '_attach_session_title_callback', lambda *_: None)
     monkeypatch.setattr(turn, '_make_bg_review_callbacks', lambda: (None, None))
-    foundry = mode == 'foundry-two-tools'
+    foundry = mode.startswith('foundry-')
     speech = None
     bridge = None
     if foundry:
         from gateway.voice_realtime.mixin import GatewayVoiceRealtimeMixin
         from plugins.platforms.discord.voice.azure_gpt_live import FoundryInput
 
-        event.voice_consult = event.voice_text_mirror = True
+        event.voice_consult = True
         event.allow_gateway_control = False
+        ctx._loop_for_step = asyncio.get_running_loop()
         event.source.user_id = '42'
         bridge = FoundryInput(adapter, 1, peer.receiver, 42, url='ws://127.0.0.1:1', deployment='test-live')
         bridge.current = lambda: True
@@ -126,20 +129,35 @@ async def test_spoken_packet_precedes_model_completion(setup, monkeypatch, tmp_p
 
     async def send(**kwargs):
         posted.append(kwargs['content'])
-        if mode in ('late-send', 'foundry-two-tools'):
+        if mode == 'late-send':
             await release_post.wait()
         return SendResult(success=mode != 'failed-send', message_id='1')
 
     if pre_tool:
         monkeypatch.setattr(adapter, 'send', send)
-    consumer_task = asyncio.create_task(consumer.run()) if pre_tool else None
+    consumer_task = asyncio.create_task(consumer.run()) if consumer is not None else None
     base_url = 'https://llm.tomahawk.jlian.co/v1'
     persistence = storage_handle(tmp_path / 'session')
     agent = AIAgent(api_key="test-key", base_url=base_url, model="glimmer-local", provider="custom",
                     quiet_mode=True, skip_context_files=True, skip_memory=True, skip_background_review=True,
                     persistence=persistence, enabled_toolsets=[], platform='discord')
     agent.api_mode = "chat_completions"
-    turn._wire_turn_agent_callbacks(agent, {}, {}, delta, interim, want_interim)
+    session_effort = {'enabled': True, 'effort': 'high'} if foundry else {}
+    turn._wire_turn_agent_callbacks(agent, {}, session_effort, delta, interim, want_interim)
+    if foundry:
+        from agent.voice_turn_route import begin_voice_turn_route, voice_turn_note
+
+        def unexpected_voice_route(*_):
+            pytest.fail('A Foundry consult must not consult auxiliary.voice_chat')
+
+        with monkeypatch.context() as route_check:
+            route_check.setattr('agent.auxiliary_task_config._get_auxiliary_task_config', unexpected_voice_route)
+            assert begin_voice_turn_route(agent, [], 'session prompt') == 'session prompt'
+        assert (vars(agent)['model'], vars(agent)['reasoning_config']) == ('glimmer-local', session_effort)
+        assert not voice_turn_note(agent)
+        assert not vars(agent)['_gateway_turn_context_notes']
+    else:
+        assert vars(agent)['_spoken_reply_pending']
     release_model = threading.Event()
     tool_started, release_tool = threading.Event(), threading.Event()
     order = {}
@@ -242,18 +260,26 @@ async def test_spoken_packet_precedes_model_completion(setup, monkeypatch, tmp_p
     task = asyncio.create_task(asyncio.to_thread(model))
     packet_writer = asyncio.create_task(asyncio.to_thread(player._do_run))
     try:
+        if mode == 'foundry-answer':
+            assert bridge is not None
+            release_model.set()
+            result = await asyncio.wait_for(task, 8)
+            assert len(calls) == 1
+            last_message = json.loads(calls[0].content)['messages'][-1]
+            assert last_message == {'role': 'user', 'content': 'Synthetic replay'}
+            assert bridge.complete_turn(bridge.owner, event._voice_call_generation, event.text,
+                                        result['final_response'], interrupted=False)
+            assert not packets and not requests
+            return
         if foundry:
-            assert bridge is not None and consumer is not None and consumer_task is not None
-            await async_wait_until(lambda: posted and tool_started.is_set())
-            assert not bridge._turn_updates
+            assert bridge is not None and consumer is None and consumer_task is None
+            await async_wait_until(lambda: bridge._turn_updates and tool_started.is_set())
+            assert not posted  # The first update reaches the bridge while the first tool is blocked.
             release_tool.set()
             result = await asyncio.wait_for(task, 5)
             assert len(calls) == 3 and result['final_response'] == TAIL
-            consumer.finish()
-            release_post.set()
-            await asyncio.wait_for(consumer_task, 5)
-            assert posted == [commentary, second]
-            assert [(kind, text) for _, kind, text in bridge._turn_updates if kind == 'commentary'] == [
+            assert not posted
+            assert [(kind, text) for _, kind, text in bridge._turn_updates] == [
                 ('commentary', commentary), ('commentary', second),
             ]
             assert bridge.complete_turn(bridge.owner, event._voice_call_generation, event.text, TAIL, interrupted=False)
@@ -274,7 +300,9 @@ async def test_spoken_packet_precedes_model_completion(setup, monkeypatch, tmp_p
             assert len(packets) == 5  # one expired frame, not the rest of the queue
             # Stock AudioPlayer catches up after a stall by bursting the remaining
             # frames. Guarded speech must resume at a steady cadence instead.
-            assert all(b[0] - a[0] >= 0.012 for a, b in zip(packets[1:], packets[2:]))
+            from itertools import pairwise
+
+            assert all(b[0] - a[0] >= 0.012 for a, b in pairwise(packets[1:]))
             assert event._spoken_turn_handled
             return
         if mode == 'late-send':
@@ -373,7 +401,7 @@ async def test_abandoned_early_audio_never_leaves_mixer(setup, edge):
             if edge.endswith("after-send"):
                 frame.on_send()
             agent = AIAgent.__new__(AIAgent)
-            setattr(agent, "spoken_stream_failure_callback", speech.on_stream_failure)
+            agent.spoken_stream_failure_callback = speech.on_stream_failure
             agent._emit_stream_end(final_text="", finished=False, error="synthetic stream drop")
             await async_wait_until(lambda: not frame.fence.current())
         else:

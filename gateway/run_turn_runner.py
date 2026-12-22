@@ -357,11 +357,33 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
 
     # ── stream consumer / interim commentary wiring ─────────────────────────────────────────
 
+    def _relay_foundry_interim(self, text: str, *, already_streamed: bool = False) -> None:
+        # This lane never streams deltas: a completed, eligible interim message is the boundary.
+        from agent.history_commentary import visible_commentary
+
+        ctx = self._ctx
+        relay = ctx.foundry_update
+        if relay is None or not ctx._run_still_current() or self._agent_interrupted():
+            return
+        safe = visible_commentary(text)
+        loop = ctx._loop_for_step
+        if safe and loop is not None and not loop.is_closed():
+            def enqueue():
+                if ctx._run_still_current() and not self._agent_interrupted():
+                    relay('commentary', safe)
+
+            with suppress(RuntimeError):
+                loop.call_soon_threadsafe(enqueue)
+
     def _setup_stream_consumer(self, platform_key):
         ctx = self._ctx
-        # A voice-only Grok Voice hand-off: its text must never reach the bound channel, not even
-        # as a streamed draft or commentary (the final send alone is too late to hold it back).
-        if ctx.mute_notification_reply or getattr(ctx, "voice_consult_silent", False):
+        if ctx.mute_notification_reply:
+            return None, None, None, False
+        # A voice-only hand-off never creates a public draft or commentary. Foundry relays only
+        # eligible, completed assistant commentary directly to the owning voice bridge.
+        if getattr(ctx, "voice_consult_silent", False):
+            if getattr(ctx, 'foundry_update', None) is not None and not stream_held():
+                return None, None, self._relay_foundry_interim, True
             return None, None, None, False
         stream_consumer = None
         # The streaming-TTS consumer is created on the outer loop thread before run_sync launches;
@@ -682,10 +704,14 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         agent.daybreak_surface = callable(_surface) and _surface(ctx.source) is True
         self._merge_turn_request_overrides(agent, turn_route)
         from gateway.session_surface import arm_surface_turn
-        # auxiliary.voice_chat route (a voice note, or an admission committed as a voice turn) and
-        # this turn's must-deliver notes; a managed worker arms its agent through the same helper.
-        arm_surface_turn(agent, runner._consume_pending_turn_sidecar_notes(ctx.session_key), voice_turn=ctx.voice_turn,
-                         spoken_reply=runner._reply_will_be_spoken(ctx.source, "voice" if ctx.voice_turn else "text"))
+        # Foundry owns speech rendering, not the backend's model, reasoning or reply style.
+        foundry_consult = getattr(ctx, 'foundry_call_event', None) is not None
+        notes = tuple(runner._consume_pending_turn_sidecar_notes(ctx.session_key))
+        arm_surface_turn(
+            agent, notes, voice_turn=ctx.voice_turn and not foundry_consult,
+            spoken_reply=not foundry_consult and runner._reply_will_be_spoken(
+                ctx.source, "voice" if ctx.voice_turn else "text"),
+        )
         agent.background_review_callback, bg_release = self._make_bg_review_callbacks()
         # Register the release hook on the adapter so base.py's finally block fires it after the
         # main response is delivered.

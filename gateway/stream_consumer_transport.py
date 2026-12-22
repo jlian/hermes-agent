@@ -17,12 +17,6 @@ from hermes_cli.observability.shared_metrics_gateway import stops_reply_clock
 
 logger = logging.getLogger("gateway.stream_consumer")
 
-# Longest interim-edit interval flood backoff may reach. Interim edits are skipped (not slept)
-# until the interval elapses, so honouring a 30s Telegram retry_after costs nothing but a
-# stale preview; anything longer is left to the strike counter and the fallback send path.
-_MAX_EDIT_BACKOFF_SECS = 30.0
-
-
 class StreamTransportMixin:
     """Send/edit/frame primitives and the transport-ordered ``_send_or_edit``."""
 
@@ -687,10 +681,8 @@ class StreamTransportMixin:
         immediate_final_fallback = False
         if self._is_flood_error(result):
             self._flood_strikes += 1
-            backoff = min(self._current_edit_interval * 2, 10.0)
-            retry_after = getattr(result, "retry_after", None)
-            if isinstance(retry_after, (int, float)) and retry_after > 0:
-                backoff = max(backoff, min(float(retry_after), _MAX_EDIT_BACKOFF_SECS))
+            from gateway.stream_edit import edit_backoff
+            backoff = edit_backoff(self._current_edit_interval, getattr(result, "retry_after", None))
             self._current_edit_interval = backoff
             logger.debug("Flood control on edit (strike %d/%d), backoff interval → %.1fs",
                          self._flood_strikes, self._MAX_FLOOD_STRIKES, self._current_edit_interval)

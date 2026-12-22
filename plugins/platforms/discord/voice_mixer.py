@@ -280,6 +280,11 @@ class VoiceMixer(discord.AudioSource):
                 return
             self._speech.append(child)
 
+    def create_committed_speech(self, *, gain: float, on_packet=None, on_pcm=None) -> CommittedSpeechChild:
+        # The gateway plugin and bundled bridge can load under separate module names.
+        # Use the same class that this mixer's packet callbacks and revocation recognize.
+        return CommittedSpeechChild(gain=gain, on_packet=on_packet, on_pcm=on_pcm)
+
     def reserve_speech_stream(self, child: CommittedSpeechChild, call_is_current: Callable[[], bool]) -> bool:
         """A starving reply still owns the only speech slot until its turn releases it."""
         with self._lock:

@@ -64,7 +64,7 @@ class TurnRunner(Protocol):
         """Drop queued, not-yet-started turns submitted with any of ``texts``."""
 
 
-def spoken_reply(text: str) -> str:
+def spoken_reply(text: str, *, preserve_under_bytes: int = 0) -> str:
     """Hermes' reply as the voice says it: markdown removed by the spoken-text cleaner, and past
     ``SPOKEN_WORD_CAP`` words cut to its opening sentences plus a pointer to the chat, still
     ending on the question the reply asks the user."""
@@ -73,7 +73,7 @@ def spoken_reply(text: str) -> str:
     from speech.synthesis.text_normalize import strip_markdown_for_tts, strip_nonspoken_blocks
 
     spoken = " ".join(strip_markdown_for_tts(strip_nonspoken_blocks(text or "")).split())
-    if len(spoken.split()) <= SPOKEN_WORD_CAP:
+    if len(spoken.encode('utf-8')) <= preserve_under_bytes or len(spoken.split()) <= SPOKEN_WORD_CAP:
         return spoken
     sentences = [s.strip() for s in _SENTENCE.findall(spoken) if s.strip()]
     kept: list[str] = []

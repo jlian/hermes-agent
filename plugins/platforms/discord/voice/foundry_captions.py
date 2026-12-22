@@ -1,97 +1,181 @@
-"""Conservative Foundry captions on the provider clock, verified at packet handoff."""
+"""Quiet provider captions in the bound Discord thread."""
 
-from collections import deque
-from difflib import SequenceMatcher
-from pathlib import Path
 import re
-import subprocess
+from collections import deque
+from dataclasses import dataclass
 
-_WORDS = re.compile(r"[a-z0-9]+(?:'[a-z0-9]+)?")
-_MODEL = Path('/usr/share/pocketsphinx/model/en-us')
-_MAX_PCM = 12 * 192_000
-def _words(text):
-    return _WORDS.findall(text.casefold().replace('’', "'"))
-
-
-def readable_voice_notes(events):
-    """Project non-consult dialogue; use only independently backed assistant text."""
-    omitted = {(e['side'], tuple(e['fragment'])) for e in events if e['type'] == 'dialogue_omit'}
-    verified = {tuple(e['fragment']) for e in events if e['type'] == 'settled_output'}
-    rows = sorted((e for e in events if e['type'] in {'input', 'output'}), key=lambda e: e['fragment'][0])
-    groups = []
-    open_lines = {}
-    for row in rows:
-        side = row['type']
-        part = tuple(row['fragment'])
-        if (side, part) in omitted or (side == 'output' and part not in verified):
-            open_lines.pop(side, None)  # Do not stitch over an unverified caption gap.
-            continue
-        speaker = 'Caller' if side == 'input' else 'Clawsita'
-        prior = open_lines.get(side)
-        if prior is not None and part[0] - prior[0] <= 900:
-            line = prior[1]
-            line[1] += part[2]
-        else:
-            line = [speaker, part[2]]
-            groups.append(line)
-        open_lines[side] = (part[1], line)
-    return [(label, ' '.join(text.split())) for label, text in groups if text.strip()]
+CAPTION_PREFIX = '[Voice] '
+CAPTION_MIC = '🎙️'
+CAPTION_GAP_MS = 900
+CAPTION_EMOJI = re.compile(r'<a?:[a-zA-Z0-9_]{2,32}:[0-9]{17,20}>')
 
 
-TRANSCRIPT_HEADING = '**Voice transcript (partial)**'
+def is_caption_message(message):
+    text = message.content
+    if text.startswith(CAPTION_PREFIX):
+        return True
+    flags = getattr(message, 'flags', None)
+    return bool(flags and flags.suppress_notifications and flags.suppress_embeds and text.endswith('*')
+                and (text.startswith(('*', f'{CAPTION_MIC} ')) or CAPTION_EMOJI.match(text)))
 
 
-class SettledCaptionCursor:
-    """Claim the next quiet exchange once, never retry an ambiguous Discord send."""
+@dataclass(eq=False)
+class _Caption:
+    side: str
+    end_ms: int
+    raw: str = ''
+    seen: int = 0
+    offset: int = 0
+    message: object = None
+    shown: str = ''
+    sealed: bool = False
 
-    def __init__(self):
-        self._through = 0
 
-    def take(self, events, confirmed, *, quiet, busy=False, skip_unverified=False):
-        if not quiet or busy or len(events) == self._through:
+class LiveCaptions:
+    """Publish provider fragments by speaker, independently of audio playout."""
+
+    def __init__(self, client, guild_id, text_id, owner_id, *, config, is_current, on_post,
+                 caller_emoji=None):
+        self.client, self.guild_id, self.text_id, self.owner_id = client, guild_id, text_id, owner_id
+        self.is_current, self.on_post = is_current, on_post
+        self.pending = deque()
+        self.active = {}
+        self.caller_emoji = (caller_emoji if isinstance(caller_emoji, str) and CAPTION_EMOJI.fullmatch(caller_emoji)
+                             else None)
+        self.interval = max(.2, config.edit_interval)
+        self.threshold = max(1, config.buffer_threshold)
+        self.last = float('-inf')
+        self.backing_off = self.disabled = False
+
+    def append(self, side, start_ms, end_ms, delta):
+        if self.disabled or not delta:
+            return
+        segment = self.active.get(side)
+        new_phrase = segment is None or start_ms - segment.end_ms >= CAPTION_GAP_MS
+        if new_phrase and any(char.isalnum() for char in delta):
+            if segment is not None:
+                segment.sealed = True
+            segment = self.active[side] = _Caption(side, end_ms)
+            self.pending.append(segment)
+        elif segment is None:
+            return  # Orphan punctuation or whitespace cannot open a post.
+        elif not new_phrase:
+            segment.end_ms = max(end_ms, segment.end_ms)
+        # A late punctuation delta belongs to the old phrase and does not bridge the gap.
+        segment.raw += delta
+        if len(self.pending) > 64 or len(segment.raw) > 65_536:
+            self.disabled = True
+            self.pending.clear()
+            self.active.clear()
+
+    def _next(self, now):
+        from gateway.stream_edit import edit_due
+
+        elapsed = now - self.last
+        if self.disabled or (self.backing_off and elapsed < self.interval):
             return None
-        batch = events[self._through:]
-        kinds = {event['type'] for event in batch}
-        if not {'input', 'output'} <= kinds:
-            return None
-        batch += [{'type': 'settled_output', 'fragment': part} for part in confirmed]
-        speakers = {speaker for speaker, _ in readable_voice_notes(batch)}
-        if speakers != {'Caller', 'Clawsita'}:
-            if skip_unverified:
-                self._through = len(events)
-            return None
-        self._through = len(events)
-        return batch
-
-
-async def publish_voice_transcript(client, guild_id, text_id, owner_id, events, *, is_current=None):
-    import discord
-    from agent.redact import redact_for_egress
-    from .azure_gpt_live import voice_history_readable
-
-    if client is None or not text_id:
+        for caption in self.pending:
+            size = len(caption.raw) - caption.seen
+            if caption.sealed or (size and (caption.message is None or (
+                    elapsed >= .2 and edit_due(elapsed, size, self.interval, self.threshold,
+                                              backing_off=self.backing_off)))):
+                return caption
         return None
-    rows = readable_voice_notes(events)
-    if not rows:
-        return None
-    content = TRANSCRIPT_HEADING
-    for label, text in rows:
-        text = discord.utils.escape_markdown(redact_for_egress(text, urls=True), as_needed=True)
-        line = f'\n**{label}:** {text}'
-        if len(content) + len(line) > 1760:
-            if content == TRANSCRIPT_HEADING:
-                content += line[:1760 - len(content)].rstrip() + '…'
-            content += '\n*Transcript shortened.*'
-            break
-        content += line
 
+    def ready(self, now):
+        return self._next(now) is not None
+
+    async def flush(self, now):
+        import discord
+        from agent.redact import redact_for_egress
+        from gateway.platforms.base import fit_prefix, utf16_len
+        from gateway.stream_consumer_redact import redact_settled
+        from gateway.stream_edit import edit_backoff
+
+        head = self._next(now)
+        if head is None:
+            return
+        raw, sealed = head.raw, head.sealed
+        try:
+            channel = await _bound_channel(self.client, self.guild_id, self.text_id, self.is_current)
+            if channel is None:
+                self.disabled = True
+                return
+            caller = _bound_caller(channel, self.owner_id, self.is_current)
+            if caller is None:
+                self.disabled = True
+                return
+            prefix = ''
+            if head.side == 'input' and self.caller_emoji:
+                prefix = f'{self.caller_emoji} '
+            elif head.side == 'input':
+                name = ' '.join(redact_for_egress(caller.display_name, urls=True).split())
+                prefix = f'{CAPTION_MIC} {discord.utils.escape_markdown(name)}: '
+            safe, end = redact_settled(raw, '', done=sealed)
+            safe = redact_for_egress(safe[:end], urls=True).strip()
+            escape = discord.utils.escape_markdown
+            # Keep full chunks in place; only the newest chunk is editable.
+            width = 2000 - utf16_len(prefix) - 2
+            tail = safe[head.offset:]
+            while tail:
+                chunk = fit_prefix(tail, width, lambda text: utf16_len(escape(text)), suffix='')
+                if not any(char.isalnum() for char in chunk):
+                    break  # Never post a punctuation-only rollover.
+                content = f'{prefix}*{escape(chunk.strip())}*'
+                if _bound_caller(channel, self.owner_id, self.is_current) is None:
+                    self.disabled = True
+                    return
+                if head.message is None:
+                    head.message = await _send_quiet(channel, content)
+                    self.on_post(head.message)
+                elif head.shown != content:
+                    await head.message.edit(content=content, allowed_mentions=discord.AllowedMentions.none())
+                head.shown = content
+                tail = tail[len(chunk):]
+                if any(char.isalnum() for char in tail):
+                    head.offset += len(chunk)
+                    head.message = None
+                else:
+                    break
+            head.seen = len(raw)
+            if not self.disabled:
+                self.pending.remove(head)
+                if not sealed:
+                    self.pending.append(head)
+            self.last, self.backing_off = now, False
+        except (discord.HTTPException, discord.RateLimited) as exc:
+            if getattr(exc, 'status', None) != 429 and not isinstance(exc, discord.RateLimited):
+                raise
+            self.interval = edit_backoff(self.interval, getattr(exc, 'retry_after', None))
+            self.last, self.backing_off = now, True
+
+
+async def send_bound_voice_text(client, guild_id, text_id, owner_id, content, *, is_current=None):
+    """Quiet text to the call's original binding only, subject to current access."""
+    channel = await _bound_channel(client, guild_id, text_id, is_current)
+    if channel is not None and _bound_caller(channel, owner_id, is_current) is not None:
+        return await _send_quiet(channel, content)
+    return None
+
+
+async def _bound_channel(client, guild_id, text_id, is_current):
+    if client is None or not text_id or (is_current is not None and not is_current()):
+        return None
     text_id = int(text_id)
     channel = client.get_channel(text_id) or await client.fetch_channel(text_id)
     guild = getattr(channel, 'guild', None)
     if guild is None or getattr(channel, 'id', None) != text_id or guild.id != guild_id:
         return None
-    send = getattr(channel, 'send', None)
-    if not callable(send) or not voice_history_readable(channel, guild.get_member(owner_id)):
+    return channel
+
+
+def _bound_caller(channel, owner_id, is_current):
+    import discord
+    from .azure_gpt_live import voice_history_readable
+
+    guild = channel.guild
+    caller = guild.get_member(owner_id)
+    if not callable(getattr(channel, 'send', None)) or not voice_history_readable(channel, caller):
         return None
     if guild.me is None:
         return None
@@ -101,98 +185,11 @@ async def publish_voice_transcript(client, guild_id, text_id, owner_id, events, 
         return None
     if (thread and (channel.archived or channel.locked)) or (is_current is not None and not is_current()):
         return None
-    return await send(content, silent=True, suppress_embeds=True, allowed_mentions=discord.AllowedMentions.none())
+    return caller
 
 
-def recognize_played_pcm(pcm):
-    """Local only. No fallback to a cloud STT provider and no wave file."""
-    if not pcm or not (_MODEL / 'en-us').is_dir():
-        return ''
-    try:
-        result = subprocess.run(['ffmpeg', '-nostdin', '-hide_banner', '-loglevel', 'error', '-threads', '1',
-                                 '-f', 's16le', '-ar', '48000', '-ac', '2', '-i', 'pipe:0',
-                                 '-af', f'asr=rate=16000:hmm={_MODEL}/en-us:dict={_MODEL}/cmudict-en-us.dict:'
-                                        f'lm={_MODEL}/en-us.lm.bin,ametadata=mode=print:key=lavfi.asr.text:file=-',
-                                 '-f', 'null', '-'], input=pcm + bytes(384_000), capture_output=True, timeout=6)
-    except (OSError, subprocess.TimeoutExpired):
-        return ''
-    if result.returncode:
-        return ''
-    return ' '.join(line.removeprefix('lavfi.asr.text=') for line in result.stdout.decode(errors='replace').splitlines()
-                    if line.startswith('lavfi.asr.text='))
+async def _send_quiet(channel, content):
+    import discord
 
-
-class PlaybackCaptions:
-    def __init__(self):
-        self._queued = deque()
-        self._sent = deque(maxlen=256)
-        self._verified = deque(maxlen=128)
-        self._pcm = bytearray()
-
-    def capture(self, pcm):
-        # Do not keep whole calls or replay a clipped tail as a fresh utterance.
-        self._pcm.extend(pcm[:max(0, _MAX_PCM - len(self._pcm))])
-
-    def take_pcm(self):
-        pcm = bytes(self._pcm)
-        self._pcm.clear()
-        return pcm
-
-    def confirm_transcript(self, fragments, local_text):
-        words = _words(local_text)
-        if len(words) < 2:
-            return
-        # Tokenize the joined stream: GPT-Live can split a word across fragments.
-        # A misrecognition must not throw away surrounding independently matched words.
-        chunks = []
-        bounds = []
-        offset = 0
-        for part in fragments:
-            text = part[2].casefold().replace('’', "'")
-            chunks.append(text)
-            bounds.append((offset, offset + len(text), part))
-            offset += len(text)
-        tokens = list(_WORDS.finditer(''.join(chunks)))
-        flat = [match[0] for match in tokens]
-        confirmed = set()
-        for i, j, count in SequenceMatcher(None, flat, words, autojunk=False).get_matching_blocks():
-            if count < (2 if count == len(words) else 3):
-                continue
-            phrase = flat[i:i + count]
-            if sum(flat[k:k + count] == phrase for k in range(len(flat) - count + 1)) != 1:
-                continue
-            if sum(words[k:k + count] == phrase for k in range(len(words) - count + 1)) != 1:
-                continue
-            confirmed.update(range(i, i + count))
-        for start, end, part in bounds:
-            overlaps = {i for i, token in enumerate(tokens) if token.start() < end and start < token.end()}
-            if overlaps and overlaps <= confirmed and part not in self._verified:
-                self._verified.append(part)
-
-    def feed(self, begin, end, start_ms, end_ms):
-        # Do not extrapolate on a clock that the provider did not send. The
-        # transcoder emits 192 bytes per millisecond of Discord PCM.
-        if (type(start_ms) is int and type(end_ms) is int and 0 <= start_ms < end_ms
-                and abs((end - begin) / 192 - (end_ms - start_ms)) <= 2):
-            self._queued.append((begin, end, start_ms, end_ms))
-
-    def discard(self):
-        self._queued.clear()
-
-    def packet(self, begin, end):
-        while self._queued and self._queued[0][0] < end:
-            low, high, start, stop = self._queued[0]
-            if high > begin:
-                left = start + (stop - start) * (max(low, begin) - low) / (high - low)
-                right = start + (stop - start) * (min(high, end) - low) / (high - low)
-                if self._sent and self._sent[-1][0] <= left <= self._sent[-1][1]:
-                    left, right = self._sent[-1][0], max(right, self._sent[-1][1])
-                    self._sent.pop()
-                self._sent.append((left, right))
-            if high > end:
-                break
-            self._queued.popleft()
-
-    def eligible(self, fragments):
-        return [part for part in fragments if part[0] < part[1]
-                and (part in self._verified or any(start <= part[0] and part[1] <= end for start, end in self._sent))]
+    return await channel.send(content, silent=True, suppress_embeds=True,
+                              allowed_mentions=discord.AllowedMentions.none())

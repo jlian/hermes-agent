@@ -226,8 +226,7 @@ class GatewayVoiceRealtimeMixin:
         """
         if (call_event is not None and call_event.source.platform is Platform.DISCORD
                 and call_event.voice_consult and isinstance(call_event._voice_call_generation, str)):
-            # This arrives as literal TEXT, but should use the ordinary per-turn voice route.
-            turn_ctx.voice_turn = True
+            # Foundry arrives as literal TEXT and uses the ordinary session model.
             turn_ctx.voice_consult_turn = True
             turn_ctx.voice_consult_silent = not call_event.voice_text_mirror
             adapter = self._delivery_adapter_for(call_event.source)

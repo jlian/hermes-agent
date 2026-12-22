@@ -3588,13 +3588,15 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             # Tear down the mixer (stops the continuous outgoing stream).
             if getattr(self, "_voice_mixers", None) is not None:
                 self._voice_mixers.pop(guild_id, None)
-            if vc and vc.is_connected():
+            if vc is not None:
                 try:
                     if vc.is_playing():
                         vc.stop()
                 except Exception:
                     pass
-                await vc.disconnect()
+                # The SDK can still own the guild's voice slot while its socket
+                # is reconnecting and is_connected() is false.
+                await vc.disconnect(force=True)
             task = self._voice_timeout_tasks.pop(guild_id, None)
             if task:
                 task.cancel()

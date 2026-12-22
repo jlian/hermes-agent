@@ -880,7 +880,10 @@ to keep the normal Grok/classic selection. Restart the gateway after changing th
 
 The caller must be the only human in the room. Azure receives mic audio and a bounded slice
 of recent visible text from the initiating chat. Hermes runs real work in that chat, and casual
-exchanges produce partial captions there during the call. A private diagnostic text trace is
+exchanges produce quiet, italicized captions there during the call. Each speaker's caption is
+edited independently, even when they overlap. A gap of at least 900 ms in that speaker's
+provider transcript starts a new message when they next speak. The caller has a microphone
+icon and display name by default; the assistant has no label. A private diagnostic text trace is
 saved on the gateway host. The bridge warns and hangs up after two minutes without caller
 activity, with no fixed client-side call duration or automatic rejoin.
 

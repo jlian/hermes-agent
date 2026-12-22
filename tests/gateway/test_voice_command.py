@@ -543,11 +543,14 @@ class TestVoiceChannelCommands:
 
     @pytest.mark.asyncio
     async def test_foundry_consult_uses_bound_thread_and_returns_only_to_live_call(self, runner, monkeypatch, tmp_path):
+        import asyncio
         from dataclasses import replace
         from gateway.config import GatewayConfig, Platform
+        from gateway.run_turn_runner import TurnRunner
         from gateway.session import SessionStore
         from gateway.session_authority import AuthorityRefusal
         from gateway.session_envelope import prepare_native, restore_native
+        from gateway.turn_context import TurnContext
 
         runner.config = GatewayConfig()
         runner.session_store = SessionStore(tmp_path / 'sessions', runner.config)
@@ -561,6 +564,7 @@ class TestVoiceChannelCommands:
         adapter._resolve_channel_prompt = MagicMock(return_value=None)
         adapter._resolve_channel_skills = MagicMock(return_value=None)
         adapter.voice_call_generation = MagicMock(return_value="one-call")
+        adapter._foundry_turn_update = MagicMock()
         adapter._streaming_tts_turn_completed = MagicMock(return_value=False)
         bridge = SimpleNamespace(complete_turn=MagicMock(), recent_voice_context=MagicMock(return_value='Caller: Blue bicycle.'))
         adapter._voice_receivers = {111: SimpleNamespace(_foundry_input=bridge)}
@@ -573,7 +577,7 @@ class TestVoiceChannelCommands:
         event = adapter.handle_message.await_args.args[0]
         bridge.recent_voice_context.assert_called_once_with(42, 'one-call', 'What did we decide?')
         assert runner._session_key_for_source(event.source) == runner._session_key_for_source(source)
-        assert event.voice_text_mirror and not event.allow_gateway_control
+        assert not event.voice_text_mirror and not event.allow_gateway_control
         payload = await prepare_native(runner, event)
         assert payload['native_text_v1']['route'] == runner._session_key_for_source(source)
         for change in ({'voice_consult': False}, {'allow_gateway_control': True}):
@@ -583,9 +587,14 @@ class TestVoiceChannelCommands:
         event = restore_native(payload, runner)
         assert event.raw_message is None and event.voice_consult and not event.allow_gateway_control
         assert event.channel_context == 'Caller: Blue bicycle.' and event.text == 'What did we decide?'
-        ctx = SimpleNamespace(voice_turn=False, voice_consult_turn=False, voice_consult_silent=False)
+        ctx = TurnContext(source=event.source, _loop_for_step=asyncio.get_running_loop())
         runner._voice_consult_mark_turn(ctx, event.message_type, call_event=event)
-        assert ctx.voice_turn and ctx.voice_consult_turn and not ctx.voice_consult_silent
+        assert not ctx.voice_turn and ctx.voice_consult_turn and ctx.voice_consult_silent
+        consumer, deltas, interim, wants_interim = TurnRunner(runner, ctx)._setup_stream_consumer('discord')
+        assert consumer is None and deltas is None and wants_interim
+        await asyncio.to_thread(interim, '<think>Private reasoning</think>I can check that.', already_streamed=False)
+        adapter._foundry_turn_update.assert_called_once_with(event, 'commentary', 'I can check that.')
+        adapter.send.assert_not_awaited()
         typed = SimpleNamespace(voice_turn=False, voice_consult_turn=False)
         runner._voice_consult_mark_turn(typed, event.message_type)
         assert not typed.voice_turn and not typed.voice_consult_turn
@@ -595,19 +604,64 @@ class TestVoiceChannelCommands:
         correction = 'Actually, give me the short version.'
         assert runner._steer_foundry_turn(111, 42, 'one-call', event.text, correction, adapter=adapter)
         assert correction in agent.steer.call_args.args[0]
+        history = [{'role': 'assistant', 'content': 'We chose Discord.'}]
+        agent._session_messages = history
+        classify = MagicMock(return_value='aside')
+        answer = MagicMock(return_value='It means a software release.')
+        monkeypatch.setattr('agent.oneshot.run_oneshot', classify)
+        monkeypatch.setattr('agent.side_question.answer_side_question', answer)
+        agent._current_main_runtime = lambda: {'model': 'model', 'api_key': 'test'}
+        adapter.platform = Platform.DISCORD
+        runner._bind_voice_input_callback(adapter)
+        route = adapter._foundry_followup_callback
+        question = 'What does that acronym stand for?'
+        async def followup(text=question, current=lambda: True):
+            return await route(111, 42, 'one-call', event.text, text, is_current=current)
+
+        assert await followup() == 'It means a software release.'
+        assert answer.call_args.args == (question, history)
+        assert answer.call_args.args[1] is not history
+        assert answer.call_args.kwargs['parent_agent'] is agent
+        assert classify.call_args.kwargs['main_runtime']['model'] == 'model'
+        adapter.handle_message.assert_awaited_once()
+        assert agent.steer.call_count == 1
+        for label in ('tools', 'ambiguous', 'correction\n/tools'):
+            classify.return_value = label
+            assert '?' in await followup('Can you check that?')
+        assert await followup('/stop') is None
+        assert answer.call_count == agent.steer.call_count == 1
+        classify.return_value = 'correction'
+        assert 'passed the correction' in await followup('Make the Discord answer more concise.')
+        assert 'Make the Discord answer more concise.' in agent.steer.call_args.args[0]
+        assert await followup(current=lambda: False) is None
+        adapter._voice_text_channels[111] = 999
+        assert await followup() is None
+        adapter._voice_text_channels[111] = 123
+        classify.side_effect = lambda **_: (setattr(adapter.voice_call_generation, 'return_value', 'new-call') or 'aside')
+        assert await followup() is None
+        assert answer.call_count == 1
+        adapter.voice_call_generation.return_value = 'one-call'
+        classify.side_effect = None
+        classify.return_value = 'aside'
+        answer.return_value = 'See https://example.invalid/invite?token=synthetic-secret'
+        assert 'synthetic-secret' not in await followup()
+        answer.side_effect = lambda *a, **k: (setattr(adapter.voice_call_generation, 'return_value', 'new-call') or 'Stale')
+        assert await followup() is None
+        adapter.voice_call_generation.return_value = 'one-call'
         for change in ({'voice_consult': False}, {'allow_gateway_control': True},
                        {'_voice_call_generation': 'old-call'}, {'text': 'A different request'}):
             active.running_event = lambda: replace(event, **change)
             assert not runner._steer_foundry_turn(111, 42, 'one-call', event.text, correction, adapter=adapter)
-        assert agent.steer.call_count == 1
+            assert await followup() is None
+        assert agent.steer.call_count == 2
         response = "We decided to keep Discord."
 
-        async def finish():
+        async def finish(result=None):
             return await runner._hmwa_deliver_turn_response(
-                event, event.source, SimpleNamespace(session_id="test"), "test", 1, {}, [], response, "", False,
+                event, event.source, SimpleNamespace(session_id="test"), "test", 1, result or {}, [], response, "", False,
             )
 
-        assert await finish() == response
+        assert await finish() is None
         bridge.complete_turn.assert_called_once_with(42, "one-call", event.text, response, interrupted=False)
         # The standard busy redirect folds a second literal voice consult into the first
         # agent turn. Delivery still has the opener but must identify the replacement.
@@ -618,11 +672,13 @@ class TestVoiceChannelCommands:
         turn.agent, turn.event = agent, event
         replacement = replace(event, text='What model is this?')
         assert runner._redirect_active_turn(agent, replacement.text, key, replacement)
-        assert await finish() == response
+        assert await finish() is None
         bridge.complete_turn.assert_called_once_with(42, "one-call", replacement.text, response, interrupted=False)
         adapter.voice_call_generation.return_value = "replacement-call"
-        assert await finish() == response
+        assert await finish() is None
         assert bridge.complete_turn.call_count == 1
+        assert await finish({'failed': True}) == response
+        assert event.voice_text_mirror  # Native terminal failures still posted by the adapter.
         runner._send_voice_reply.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -900,7 +956,8 @@ class TestDiscordVoiceChannelMethods:
         mock_vc = MagicMock()
         mock_vc.is_connected.return_value = True
 
-        async def disconnect():
+        async def disconnect(*, force):
+            assert force is True
             assert adapter.voice_call_generation(111) is None
             events.append("disconnect")
 

@@ -37,14 +37,19 @@ async def test_seed_visible_history_checks_access_and_bounds_text():
     membership = None
     seen = []
 
-    def message(text, *, author=42, bot=False, card=False):
+    def message(text, *, author=42, bot=False, card=False, quiet=False):
         return SimpleNamespace(content=text, author=SimpleNamespace(id=author, bot=bot),
                                is_system=lambda: False, webhook_id=None, interaction_metadata=None,
+                               flags=SimpleNamespace(suppress_notifications=quiet, suppress_embeds=quiet),
                                components=[object()] if card else [])
 
     async def history(*, limit):
         seen.append(limit)
         for msg in [message('ignore other bot', author=7, bot=True), message('ignore card', card=True),
+                    message('[Voice] John: Do not misattribute me', author=11, bot=True),
+                    message('🎙️ John: *Do not misattribute me*', author=11, bot=True, quiet=True),
+                    message('<:caller:1584834031512453130> *Do not misattribute me*', author=11, bot=True, quiet=True),
+                    message('*Do not seed this caption*', author=11, bot=True, quiet=True),
                     message('bot reply', author=11, bot=True), message('x' * 1500),
                     *(message(str(i)) for i in range(30))]:
             yield msg
@@ -59,6 +64,155 @@ async def test_seed_visible_history_checks_access_and_bounds_text():
     assert seed[0]['content'][0]['text'] == '21'
     assert seed[-2]['content'][0]['text'] == 'x' * 1200
     assert seed[-1]['role'] == 'assistant' and seed[-1]['content'][0]['text'] == 'bot reply'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('burst_frames', 'slow_control', 'close_codes'), [
+    (54, False, ()), (110, False, ()), (54, True, ()), (0, False, (1011,)),
+    (0, False, (1011, 1011)), (0, False, (1008,)),
+], ids=['bridge-queue', 'receiver-queue', 'stalled-control', 'socket-drop', 'repeat-drop', 'policy-close'])
+async def test_provider_recovery_keeps_discord_call(
+        capture, monkeypatch, tmp_path, burst_frames, slow_control, close_codes):
+    adapter, receiver, _, push, _, _ = capture
+    monkeypatch.setattr('hermes_constants.get_hermes_home', lambda: tmp_path)
+    monkeypatch.setattr('speech.voice.live_policy.voice_section', dict)
+    adapter._voice_reply_mutes = {}
+    vc = adapter._voice_clients[7]
+    caller = SimpleNamespace(id=42, bot=False)
+    vc.channel.members = [caller]
+    vc.channel.voice_states = {42: object()}
+    adapter._is_allowed_user = lambda *a, **kw: True
+    adapter._voice_input_authorizer = lambda *a: True
+    damaged = asyncio.Event()
+    fresh_pcm = asyncio.Event()
+    repeat = asyncio.Event()
+    control_blocked = asyncio.Event()
+    release_control = asyncio.Event()
+    reply = asyncio.Event()
+    requests = []
+    sessions = []
+    closed = []
+    notices = []
+    mixer = VoiceMixer()
+    bridge = azure_gpt_live.FoundryInput(adapter, 7, receiver, 42, url='', deployment='test')
+    bridge.enable_capture()
+    guild = SimpleNamespace(id=7, me=object(), get_member=lambda _: caller)
+
+    async def notice(text, **kwargs):
+        assert kwargs['silent']
+        notices.append(text)
+        return SimpleNamespace(id=1)
+
+    channel = SimpleNamespace(id=8, guild=guild, send=notice, permissions_for=lambda _: SimpleNamespace(
+        view_channel=True, read_message_history=True, send_messages=True))
+    adapter._client = SimpleNamespace(get_channel=lambda _: channel, get_guild=lambda _: guild)
+    if slow_control:
+        from websockets.asyncio.client import ClientConnection
+        original_send = ClientConnection.send
+
+        async def hold_retry(connection, message, *args, **kwargs):
+            if json.loads(message).get('event_id') == 'mic-retry':
+                control_blocked.set()
+                await release_control.wait()
+            return await original_send(connection, message, *args, **kwargs)
+
+        monkeypatch.setattr(ClientConnection, 'send', hold_retry)
+
+    async def consult(guild, user, text, *, call_generation, **kwargs):
+        requests.append(text)
+        bridge.complete_turn(user, call_generation, text, 'Fresh answer.', interrupted=False)
+
+    async def peer(ws):
+        assert json.loads(await ws.recv())['type'] == 'session.start'
+        assert len(sessions) < 2
+        number = len(sessions)
+        sessions.append(ws)
+        await ws.send(json.dumps({'type': 'session.started'}))
+        if number == 1 and len(close_codes) == 2:
+            await ws.close(code=close_codes[1])
+            return
+        if number == 1:
+            await ws.send(json.dumps({'type': 'session.output_transcript.delta', 'start_ms': 0,
+                                      'end_ms': 100, 'delta': 'Unsolicited seeded greeting.'}))
+        heard = False
+        async for message in ws:
+            event = json.loads(message)
+            if event['type'] == 'session.input_audio.append' and not heard:
+                pcm = base64.b64decode(event['audio'])
+                if not pcm.strip(b'\x00'):
+                    continue
+                heard = True
+                if number == 1:
+                    assert b'\x00\x40' not in pcm, 'stale mic audio crossed the provider reset'
+                    fresh_pcm.set()
+                await ws.send(json.dumps({'type': 'session.input_transcript.delta', 'start_ms': 100,
+                                          'end_ms': 250, 'delta': ['Clipped request', 'Fresh request'][number]}))
+                await ws.send(json.dumps({'type': 'session.delegation.created', 'offset_ms': 300,
+                                          'delegation': {'id': 'd-1', 'target': 'client'}}))
+                if number == 0:
+                    damaged.set()
+                    if close_codes:
+                        await ws.close(code=close_codes[0])
+                        return
+            elif event['type'] == 'session.commentary.append':
+                if number == 1 and 'repeat' in event['content'].casefold():
+                    repeat.set()
+                elif number == 1 and event['content'] == 'Fresh answer.':
+                    reply.set()
+            elif event['type'] == 'session.close':
+                closed.append(number)
+                await ws.send(json.dumps({'type': 'session.closed'}))
+                return
+
+    adapter._voice_input_callback = consult
+    async with serve(peer, '127.0.0.1', 0) as server:
+        bridge.url = f'ws://127.0.0.1:{next(iter(server.sockets)).getsockname()[1]}'
+        try:
+            await bridge.begin(mixer, 'test-key')
+            for _ in range(10):
+                push([b'\x00\x20' * 1920])
+                await asyncio.sleep(.02)
+                if damaged.is_set():
+                    break
+            await asyncio.wait_for(damaged.wait(), 2)
+            if close_codes in ((1011, 1011), (1008,)):
+                from unittest.mock import AsyncMock
+
+                receiver._azure_gpt_live = True
+                adapter._voice_live_calls = None
+                adapter._on_voice_disconnect = None
+                vc.disconnect = AsyncMock()
+                listener = asyncio.create_task(adapter._voice_listen_loop(7, chained=bridge))
+                adapter._voice_listen_tasks = {7: listener}
+                adapter._voice_locks = {}
+                adapter._voice_timeout_tasks = {}
+                adapter._voice_mixers = {7: mixer}
+                adapter._voice_sources = {}
+                assert bridge.task is not None
+                await asyncio.wait_for(asyncio.shield(bridge.task), 4)
+                await asyncio.wait_for(listener, 2)
+                vc.disconnect.assert_awaited_once_with(force=True)
+                assert 7 not in adapter._voice_clients
+                assert len(notices) == 1 and '/voice join' in notices[0]
+                assert len(sessions) == len(close_codes) and not requests and not repeat.is_set()
+                return
+            if burst_frames:
+                push([b'\x00\x40' * 1920] * burst_frames)
+            await asyncio.wait_for((control_blocked if slow_control else repeat).wait(), 4)
+            assert not bridge.ended and adapter._voice_clients[7] is vc
+            assert requests == []
+            assert bridge.transcripts['output'] == []
+            push([b'\x00\x20' * 1920] * 2)
+            if slow_control:
+                await asyncio.wait_for(fresh_pcm.wait(), 1)
+                release_control.set()
+                await asyncio.wait_for(repeat.wait(), 2)
+            await asyncio.wait_for(reply.wait(), 3)
+            assert requests == ['Fresh request']
+        finally:
+            release_control.set()
+            await bridge.close()
+    assert closed == ([0, 1] if burst_frames else [1])
 
 
 @pytest.mark.asyncio
@@ -78,76 +232,11 @@ async def test_dead_foundry_listener_disconnects_its_call(capture):
     assert 7 not in adapter._voice_listen_tasks
 
 
-def test_caption_requires_a_complete_timed_span_at_packet_handoff():
-    from plugins.platforms.discord.voice.foundry_captions import PlaybackCaptions
-
-    captions = PlaybackCaptions()
-    captions.feed(0, 3840 * 4, 200, 280)
-    first = (200, 240, 'The heard sentence.')
-    cut = (240, 280, 'The unsent sentence.')
-    captions.packet(0, 3840)
-    assert captions.eligible([first, cut]) == []
-    captions.packet(3840, 7680)
-    assert captions.eligible([first, cut]) == [first]
-    captions.feed(15360, 19200, None, None)
-    captions.packet(15360, 19200)
-    captions.feed(19200, 23040, 350, 370)
-    captions.packet(19200, 23040)
-    fresh = (350, 370, 'A fresh reply.')
-    assert captions.eligible([first, cut, fresh]) == [first, fresh]
-
-
-def test_untimed_caption_only_keeps_words_verified_in_packet_audio():
-    from plugins.platforms.discord.voice.foundry_captions import PlaybackCaptions
-
-    captions = PlaybackCaptions()
-    first = (200, 400, ' Blue bicycle.')
-    lost = (400, 600, ' Green turtle.')
-    captions.confirm_transcript([first, lost], 'blue bicycle')
-    assert captions.eligible([first, lost]) == [first]
-    captions.confirm_transcript([lost], 'green')
-    assert captions.eligible([first, lost]) == [first]
-    captions.confirm_transcript([lost], 'green turtle')
-    assert captions.eligible([first, lost]) == [first, lost]
-
-
-def test_local_recognizer_reads_synthetic_packet_audio_without_a_wave_file():
-    import shutil
-    from plugins.platforms.discord.voice.foundry_captions import _MODEL, recognize_played_pcm
-
-    if not shutil.which('ffmpeg') or not (_MODEL / 'en-us').is_dir():
-        pytest.skip('local PocketSphinx model not installed')
-    pcm = subprocess.check_output(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i',
-                                   'flite=text=hello world:voice=slt', '-ar', '48000', '-ac', '2', '-f', 's16le', '-'])
-    assert recognize_played_pcm(bytes(19200) + pcm) == 'hello world'
-
-
-def test_caption_alignment_handles_split_words_and_one_bad_word_without_inventing_the_cut_tail():
-    from plugins.platforms.discord.voice.foundry_captions import PlaybackCaptions
-
-    fragments = [(0, 100, 'We heard the sil'), (100, 200, 'ver mango'), (200, 300, ' today.'),
-                 (300, 400, ' The story continued.')]
-    captions = PlaybackCaptions()
-    captions.confirm_transcript(fragments, 'we heard the silver mango yesterday')
-    assert captions.eligible(fragments) == fragments[:2]
-
-
-def test_readable_voice_notes_exclude_hermes_turns_and_never_promote_generated_tail():
-    from plugins.platforms.discord.voice.foundry_captions import readable_voice_notes
-
-    events = [
-        {'type': 'input', 'fragment': (0, 200, ' Hello there.')},
-        {'type': 'output', 'fragment': (300, 500, 'Hello world.')},
-        {'type': 'output', 'fragment': (500, 700, ' Unsounded tail.')},
-        {'type': 'input', 'fragment': (800, 900, ' Check uptime.')},
-        {'type': 'dialogue_omit', 'side': 'input', 'fragment': (800, 900, ' Check uptime.')},
-        {'type': 'output', 'fragment': (1000, 1200, 'One day.')},
-        {'type': 'dialogue_omit', 'side': 'output', 'fragment': (1000, 1200, 'One day.')},
-        {'type': 'settled_output', 'fragment': (300, 500, 'Hello world.')},
-        {'type': 'settled_output', 'fragment': (1000, 1200, 'One day.')},
-    ]
-    assert readable_voice_notes(events) == [('Caller', 'Hello there.'), ('Clawsita', 'Hello world.')]
-
+def test_foundry_mic_pacer_recovers_from_small_delays_without_unbounded_catchup():
+    start = 10.0
+    assert azure_gpt_live.next_mic_tick(start, 10.006) == pytest.approx(10.02)
+    assert azure_gpt_live.next_mic_tick(start, 10.05) == pytest.approx(10.02)
+    assert azure_gpt_live.next_mic_tick(start, 11) == pytest.approx(10.94)
 
 
 @pytest.mark.asyncio
@@ -155,66 +244,103 @@ async def test_transcript_post_uses_exact_channel_and_suppresses_notifications()
     from unittest.mock import AsyncMock
     from plugins.platforms.discord.voice import foundry_captions
 
-    owner = SimpleNamespace(id=42)
+    owner = SimpleNamespace(id=42, display_name='John')
     bot = SimpleNamespace(id=41)
     guild = SimpleNamespace(id=7, me=bot, get_member=lambda uid: owner if uid == 42 else None)
     perms = SimpleNamespace(view_channel=True, read_message_history=True, send_messages=True)
     channel = SimpleNamespace(id=555, guild=guild, permissions_for=lambda _: perms, send=AsyncMock())
     client = SimpleNamespace(get_channel=lambda _: channel)
-    events = [{'type': 'input', 'fragment': (0, 100, 'Hello @everyone.')},
-              {'type': 'output', 'fragment': (200, 300, 'Unplayed words.')}]
-    publish = getattr(foundry_captions, 'publish_voice_transcript', None)
-    assert publish is not None, 'expected a Discord transcript publisher'
-    await publish(client, 7, 555, 42, events)
-    channel.send.assert_awaited_once()
-    args, kwargs = channel.send.await_args
-    assert 'Caller:' in args[0] and 'Hello' in args[0] and 'Unplayed words' not in args[0]
-    assert kwargs['silent'] and kwargs['suppress_embeds']
-    assert kwargs['allowed_mentions'].to_dict()['parse'] == []
-    await publish(client, 7, 556, 42, events)
-    await publish(client, 8, 555, 42, events)
-    await publish(client, 7, 555, 43, events)
+    settings = SimpleNamespace(enabled=False, edit_interval=.8, buffer_threshold=24)
+
+    async def publish(guild_id, text_id, owner_id):
+        captions = foundry_captions.LiveCaptions(client, guild_id, text_id, owner_id, config=settings,
+                                                is_current=lambda: True, on_post=lambda _: None)
+        captions.append('input', 0, 400, 'Hello @everyone.')
+        captions.append('output', 100, 500, 'Unplayed words.')
+        await captions.flush(0)
+        await captions.flush(1)
+
+    await publish(7, 555, 42)
+    assert [call.args[0] for call in channel.send.await_args_list] == [
+        '🎙️ John: *Hello @everyone.*', '*Unplayed words.*',
+    ]
+    for call in channel.send.await_args_list:
+        assert call.kwargs['silent'] and call.kwargs['suppress_embeds']
+        assert call.kwargs['allowed_mentions'].to_dict()['parse'] == []
+    await publish(7, 556, 42)
+    await publish(8, 555, 42)
+    await publish(7, 555, 43)
     perms.view_channel = False
-    await publish(client, 7, 555, 42, events)
+    await publish(7, 555, 42)
+    assert channel.send.await_count == 2
+    perms.view_channel = True
+
+    async def lose_read_access_after_first_caption(*args, **kwargs):
+        perms.read_message_history = False
+        return SimpleNamespace(id=1)
+
+    channel.send.reset_mock(side_effect=True)
+    channel.send.side_effect = lose_read_access_after_first_caption
+    await publish(7, 555, 42)
     channel.send.assert_awaited_once()
 
 
-def test_settled_caption_batch_waits_for_quiet_playout_and_never_reposts():
-    from plugins.platforms.discord.voice import foundry_captions as captions
+@pytest.mark.asyncio
+async def test_live_caption_edit_backoff_and_current_check():
+    from unittest.mock import AsyncMock
+    from plugins.platforms.discord.voice.foundry_captions import LiveCaptions
 
-    cursor_cls = getattr(captions, 'SettledCaptionCursor', None)
-    assert cursor_cls is not None, 'expected a per-exchange posting cursor'
-    cursor = cursor_cls()
-    heard = (200, 300, 'Hello there.')
-    events = [{'type': 'input', 'fragment': (0, 100, 'Hello.')},
-              {'type': 'output', 'fragment': heard}]
-    assert cursor.take(events, [heard], quiet=False) is None
-    assert cursor.take(events, [heard], quiet=True, busy=True) is None
-    assert cursor.take(events, [], quiet=True) is None
-    first = cursor.take(events, [heard], quiet=True)
-    assert captions.readable_voice_notes(first) == [('Caller', 'Hello.'), ('Clawsita', 'Hello there.')]
-    assert cursor.take(events, [heard], quiet=True) is None
-    relayed = (600, 700, 'Task finished.')
-    events += [{'type': 'input', 'fragment': (400, 500, 'Check uptime.')},
-               {'type': 'dialogue_omit', 'side': 'input', 'fragment': (400, 500, 'Check uptime.')},
-               {'type': 'output', 'fragment': relayed}, {'type': 'dialogue_omit', 'side': 'output', 'fragment': relayed}]
-    assert cursor.take(events, [heard, relayed], quiet=True) is None
-    next_reply = (800, 900, 'Goodbye.')
-    events += [{'type': 'input', 'fragment': (750, 800, 'See you.')}, {'type': 'output', 'fragment': next_reply}]
-    assert captions.readable_voice_notes(cursor.take(events, [heard, relayed, next_reply], quiet=True)) == [
-        ('Caller', 'See you.'), ('Clawsita', 'Goodbye.')]
+    owner = SimpleNamespace(id=42, display_name='John')
+    guild = SimpleNamespace(id=7, me=object(), get_member=lambda _: owner)
+    perms = SimpleNamespace(view_channel=True, read_message_history=True, send_messages=True)
+    edit = AsyncMock(side_effect=[discord.RateLimited(2), None])
+    message = SimpleNamespace(id=1, edit=edit)
+    channel = SimpleNamespace(id=555, guild=guild, permissions_for=lambda _: perms,
+                              send=AsyncMock(return_value=message))
+    client = SimpleNamespace(get_channel=lambda _: channel)
+    current = True
+    writer = LiveCaptions(client, 7, 555, 42, config=SimpleNamespace(edit_interval=.8, buffer_threshold=24),
+                          is_current=lambda: current, on_post=lambda _: None)
+    writer.append('output', 0, 400, 'Hello')
+    assert writer.ready(0)
+    await writer.flush(0)
+    writer.append('output', 400, 800, ' world.')
+    assert not writer.ready(.79) and writer.ready(.8)
+    await writer.flush(.8)
+    writer.append('input', 750, 1100, 'Another speaker.')
+    writer.append('output', 800, 1200, ' Here are more words than the threshold.')
+    assert not writer.ready(2.79) and writer.ready(2.81)
+    await writer.flush(2.81)
+    assert edit.await_args_list[-1].kwargs['content'] == '*Hello world. Here are more words than the threshold.*'
+    assert channel.send.await_count == 1
+    writer.append('output', 1200, 1500, ' Must not land.')
+    current = False
+    await writer.flush(5)
+    assert edit.await_count == 2 and channel.send.await_count == 1
 
 
-def test_caption_does_not_split_either_speaker_at_overlapping_provider_offsets():
-    from plugins.platforms.discord.voice.foundry_captions import readable_voice_notes
+def test_voice_idle_pauses_for_work_and_reply_then_restarts():
+    from plugins.platforms.discord.voice.azure_gpt_live import VoiceIdleTimer
 
-    output = [(100, 200, 'Hello'), (200, 300, ' world.')]
-    events = [{'type': 'input', 'fragment': (0, 100, 'Say it')},
-              {'type': 'output', 'fragment': output[0]},
-              {'type': 'input', 'fragment': (200, 300, ' again.')},
-              {'type': 'output', 'fragment': output[1]}]
-    events += [{'type': 'settled_output', 'fragment': part} for part in output]
-    assert readable_voice_notes(events) == [('Caller', 'Say it again.'), ('Clawsita', 'Hello world.')]
+    timer = VoiceIdleTimer(0, idle_seconds=120, warning_seconds=15, work_seconds=600)
+    assert timer.check(105) == 'warn'
+    assert timer.check(110, busy=True) is None
+    assert not timer.warning_current
+    assert timer.check(250, busy=True) is None
+    assert timer.check(270) is None
+    assert timer.check(374) is None
+    assert timer.check(375) == 'warn'
+    assert timer.check(390) == 'idle_timeout'
+
+
+def test_voice_idle_caps_stuck_work_even_with_caller_activity():
+    from plugins.platforms.discord.voice.azure_gpt_live import VoiceIdleTimer
+
+    timer = VoiceIdleTimer(0, idle_seconds=120, warning_seconds=15, work_seconds=600)
+    assert timer.check(10, busy=True) is None
+    timer.caller_activity(590)
+    assert timer.check(609, busy=True) is None
+    assert timer.check(610, busy=True) == 'work_timeout'
 
 
 def test_spoken_card_requires_its_own_code_and_explicit_prefix():
@@ -235,8 +361,8 @@ def test_streamed_reply_speaks_new_complete_sentences_before_final():
     stream = ReplySpeechStream()
     assert stream.snapshot('The first result is red apple. The next') == 'The first result is red apple.'
     assert not stream.snapshot('The first result is red apple. The next')
-    assert stream.snapshot('The first result is red apple. The next result is green turtle. And') == 'The next result is green turtle.'
-    assert stream.remaining('The first result is red apple. The next result is green turtle. And we are done.') == 'And we are done.'
+    assert stream.snapshot('The first result is red apple. The next result is green turtle. And') == ' The next result is green turtle.'
+    assert stream.remaining('The first result is red apple. The next result is green turtle. And we are done.') == ' And we are done.'
     assert stream.remaining('A corrected result.') == 'A corrected result.'
     stream.reset()
     assert stream.remaining('The first result is red apple.') == 'The first result is red apple.'
@@ -270,15 +396,19 @@ def test_spoken_approval_only_resolves_the_card_named_by_its_code(monkeypatch):
     pytest.param('progress', id='loopback-progress'),
     pytest.param('steer', id='loopback-steer'),
     pytest.param('replace', id='loopback-replace'),
+    pytest.param('slash-followup', id='loopback-slash-followup'),
     pytest.param('barge', id='loopback-barge'),
+    pytest.param('barge-flat', id='loopback-barge-plugin-import'),
     pytest.param('aside', id='loopback-aside'),
+    pytest.param('side-question', id='loopback-side-question'),
     pytest.param('voice-style', id='loopback-voice-style'),
     pytest.param('voice-card', id='loopback-voice-card'),
     pytest.param('stream', id='loopback-stream-reply'),
+    pytest.param('normal-text', id='loopback-normal-text'),
     pytest.param('limit', id='loopback-idle'),
     pytest.param(True, marks=pytest.mark.live, id='azure'),
     pytest.param('uptime', marks=pytest.mark.live, id='azure-uptime')])
-async def test_foundry_discord_audio(capture, monkeypatch, caplog, live, tmp_path):
+async def test_foundry_discord_audio(capture, monkeypatch, live, tmp_path):
     from unittest.mock import AsyncMock
 
     monkeypatch.setattr('hermes_constants.get_hermes_home', lambda: tmp_path)
@@ -286,23 +416,35 @@ async def test_foundry_discord_audio(capture, monkeypatch, caplog, live, tmp_pat
     recover = live in ('recover', 'recover-late')
     progress = live == 'progress'
     steering = live == 'steer'
+    side_question = live == 'side-question'
     replacing = live == 'replace'
-    barge = live == 'barge'
+    slash_followup = live == 'slash-followup'
+    flat_mixer = live == 'barge-flat'
+    barge = live in ('barge', 'barge-flat')
     aside = live == 'aside'
     style = live == 'voice-style'
     card = live == 'voice-card'
     streaming = live == 'stream'
+    normal_text = live == 'normal-text'
+    secret = 'sk-livetest-abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'
+    normal_reply = ('## Full result\n\n- **Details:** `check --verbose`\n\n' +
+                    'Here is another detail. 🧪\n' * 40 + '\n' + 'é' * 275 +
+                    f'\nAuthorization: Bearer {secret}\n\nFinal line.')
+    normal_frames = []
     limited = live == 'limit'
     if recover:
         live = False
         monkeypatch.setattr(azure_gpt_live, 'PROMISE_QUIET', 0.15, raising=False)
     if progress:
         live = False
-        monkeypatch.setattr(azure_gpt_live, 'FIRST_PROGRESS_SECONDS', 0.3, raising=False)
+        # A real delegation must survive past the ordinary idle deadline.
+        monkeypatch.setattr(azure_gpt_live, 'IDLE_SECONDS', 2.0)
+        monkeypatch.setattr(azure_gpt_live, 'IDLE_WARNING_SECONDS', 0.5)
+        monkeypatch.setattr(azure_gpt_live, 'FIRST_PROGRESS_SECONDS', 2.5, raising=False)
     if limited:
         monkeypatch.setattr(azure_gpt_live, 'IDLE_SECONDS', 3.5, raising=False)
         monkeypatch.setattr(azure_gpt_live, 'IDLE_WARNING_SECONDS', 1.0, raising=False)
-    if steering or replacing or limited or barge or aside or style or card or streaming:
+    if steering or side_question or replacing or slash_followup or limited or barge or aside or style or card or streaming or normal_text:
         live = False
     path = os.environ.get('FOUNDRY_LIVE_SMOKE_ENV')
     if live and not path:
@@ -312,6 +454,24 @@ async def test_foundry_discord_audio(capture, monkeypatch, caplog, live, tmp_pat
     monkeypatch.setattr('speech.voice.live_policy.voice_section', lambda: {'gpt_live': {'voice': 'ripple'}})
     adapter, receiver, _, push, sink, _ = capture
     adapter._voice_reply_mutes = {}
+    notices = []
+    limit_warning = asyncio.Event()
+    if limited:
+        async def send_notice(text, **kwargs):
+            assert kwargs['silent'] and not kwargs['allowed_mentions'].everyone
+            notices.append(text)
+            if text.startswith('Voice will disconnect'):
+                limit_warning.set()
+            return SimpleNamespace(id=len(notices))
+
+        member = SimpleNamespace(id=42, display_name='John', bot=False)
+        guild = SimpleNamespace(id=7, me=object(), get_member=lambda uid: member if uid == 42 else None)
+        target = SimpleNamespace(id=123, guild=guild, send=send_notice, permissions_for=lambda _: SimpleNamespace(
+            view_channel=True, read_message_history=True, send_messages=True))
+        adapter._voice_text_channels = {7: 123}
+        adapter._client = SimpleNamespace(get_channel=lambda channel_id: target if channel_id == 123 else None,
+                                          get_guild=lambda guild_id: guild if guild_id == 7 else None)
+        adapter._voice_clients[7].channel.voice_states = {42: object()}
     adapter._foundry_seed_history = AsyncMock(return_value=[
         {'type': 'message', 'role': 'user', 'content': [{'type': 'input_text', 'text': 'The test marker is blue bicycle.'}]},
         {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'Noted.'}]},
@@ -332,7 +492,19 @@ async def test_foundry_discord_audio(capture, monkeypatch, caplog, live, tmp_pat
     else:
         url, deployment = '', 'synthetic-live-deployment'
     bridge = azure_gpt_live.FoundryInput(adapter, 7, receiver, 42, url=url, deployment=deployment)
-    mixer = VoiceMixer()
+    if flat_mixer:
+        # The gateway loads the adapter as a plugin; it prefers flat sibling
+        # imports, while the Azure bridge is imported from the bundled package.
+        monkeypatch.syspath_prepend(str(Path(azure_gpt_live.__file__).resolve().parents[1]))
+        import voice_mixer as plugin_mixer
+
+        mixer = plugin_mixer.VoiceMixer()
+        frame_type = plugin_mixer.FencedPCM
+        writer_type = plugin_mixer.fenced_playout.FencedVoiceClient
+    else:
+        mixer = VoiceMixer()
+        frame_type = FencedPCM
+        writer_type = FencedVoiceClient
     adapter._voice_mixers = {7: mixer}
     adapter._is_allowed_user = lambda *a, **kw: True
     adapter._voice_input_authorizer = lambda *a: True
@@ -344,7 +516,8 @@ async def test_foundry_discord_audio(capture, monkeypatch, caplog, live, tmp_pat
     sent = []
     delegation_reply = asyncio.Event()
     handoff_started = asyncio.Event()
-    progress_seen = asyncio.Event()
+    tool_update_seen = asyncio.Event()
+    periodic_reminder_seen = asyncio.Event()
     correction_seen = asyncio.Event()
     stop_seen = asyncio.Event()
     aside_seen = asyncio.Event()
@@ -352,36 +525,36 @@ async def test_foundry_discord_audio(capture, monkeypatch, caplog, live, tmp_pat
     first_sentence = asyncio.Event()
     second_sentence = asyncio.Event()
     finish_barged_turn = asyncio.Event()
-    limit_warning = asyncio.Event()
-    caplog.set_level('DEBUG', logger=azure_gpt_live.__name__)
     requests = []
     corrections = []
 
-    def steer(guild, user, generation, original, correction):
+    async def route_followup(guild, user, generation, original, utterance, *, is_current):
         assert (guild, user, original) == (7, 42, 'What did we decide earlier?')
         assert generation == bridge.capture_generation
-        corrections.append(correction)
-        return True
+        assert is_current()
+        corrections.append(utterance)
+        if side_question:
+            return 'RTP means Real-time Transport Protocol.'
+        if replacing:
+            return 'Should I change the current task?'
+        assert steering
+        return 'I’ve passed the correction.'
 
-    adapter._foundry_steer_callback = steer
+    adapter._foundry_followup_callback = route_followup
 
     async def voice_input(guild, user, text, *, consult, call_generation, capture_is_current):
         requests.append((guild, user, text))
         assert consult and capture_is_current()
         handoff_started.set()
-        if replacing:
-            if len(requests) == 2:
-                assert not bridge.complete_turn(user, call_generation, 'What did we decide earlier?',
-                                                'Stale reply.', interrupted=False)
-                assert bridge.complete_turn(user, call_generation, text, 'Verified by Hermes.', interrupted=False)
-            return
         if progress or live == 'uptime':
             assert bridge.queue_turn_update(user, call_generation, text, 'commentary', 'Checking the test now.')
             assert bridge.queue_turn_update(user, call_generation, text, 'thinking', 'Hermes started a tool.')
             assert not bridge.queue_turn_update(user, 'old-call', text, 'commentary', 'Stale update.')
         if progress:
-            await asyncio.wait_for(progress_seen.wait(), 2)
-        if steering:
+            await asyncio.wait_for(tool_update_seen.wait(), 2)
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(periodic_reminder_seen.wait(), 4)
+        if steering or side_question or replacing or slash_followup:
             await asyncio.wait_for(correction_seen.wait(), 2)
         if barge:
             await asyncio.wait_for(finish_barged_turn.wait(), 5)
@@ -423,11 +596,9 @@ async def test_foundry_discord_audio(capture, monkeypatch, caplog, live, tmp_pat
             finally:
                 worker.cancel()
                 await asyncio.gather(worker, return_exceptions=True)
-        if late:
-            from tests.waiting import async_wait_until
-            await async_wait_until(lambda: 'Foundry late delegation joined recovered request' in caplog.text)
         reply = ('The synthetic result is 123 seconds.' if live == 'uptime'
                  else 'The first result is red apple. The next result is green turtle. And we are done.' if streaming
+                 else normal_reply if normal_text
                  else 'Verified by Hermes.')
         assert not bridge.complete_turn(user, 'old-call', text, reply, interrupted=False)
         assert bridge.complete_turn(user, call_generation, text, reply, interrupted=False)
@@ -436,7 +607,7 @@ async def test_foundry_discord_audio(capture, monkeypatch, caplog, live, tmp_pat
     adapter._voice_input_callback = voice_input
     if not discord.opus.is_loaded():
         discord.opus.load_opus('libopus.so.0')
-    writer = object.__new__(FencedVoiceClient)
+    writer = object.__new__(writer_type)
     writer.sequence = writer.timestamp = writer._incr_nonce = 0
     writer._connection = SimpleNamespace(ssrc=123, secret_key=bytes(32), dave_session=None,
         mode='aead_xchacha20_poly1305_rtpsize', send_packet=sent.append)
@@ -455,6 +626,7 @@ async def test_foundry_discord_audio(capture, monkeypatch, caplog, live, tmp_pat
         assert 'Delegate all substantive questions' not in instructions
         await ws.send(json.dumps({'type': 'session.started'}))
         replied = False
+        card_code = None
         async for raw in ws:
             event = json.loads(raw)
             if event['type'] == 'session.instructions.append':
@@ -466,11 +638,12 @@ async def test_foundry_discord_audio(capture, monkeypatch, caplog, live, tmp_pat
             if event['type'] == 'session.thinking.append':
                 if event['content'] == 'Hermes started a tool.':
                     assert (progress or aside) and event['delegation_id'] == 'd-1'
+                    tool_update_seen.set()
                     continue
-                assert progress and not progress_seen.is_set()
+                assert progress and not periodic_reminder_seen.is_set()
                 assert event['delegation_id'] == 'd-1'
                 assert 'still working' in event['content']
-                progress_seen.set()
+                periodic_reminder_seen.set()
                 continue
             if event['type'] == 'session.commentary.append':
                 if streaming:
@@ -481,18 +654,15 @@ async def test_foundry_discord_audio(capture, monkeypatch, caplog, live, tmp_pat
                         assert content == 'The first result is red apple.' and pending and not pending[2].done()
                         first_sentence.set()
                     elif not second_sentence.is_set():
-                        assert content == 'The next result is green turtle.' and pending and not pending[2].done()
+                        assert content == ' The next result is green turtle.' and pending and not pending[2].done()
                         second_sentence.set()
                     else:
-                        assert content == 'And we are done.'
+                        assert content == ' And we are done.'
                         delegation_reply.set()
                     continue
                 if card and event['content'].startswith('Which marker?'):
-                    code = event['content'].split('Answer ', 1)[1].split(',', 1)[0]
-                    await ws.send(json.dumps({'type': 'session.input_transcript.delta', 'start_ms': 3900,
-                                              'end_ms': 4100, 'delta': f'Answer {code}: blue bicycle'}))
-                    await ws.send(json.dumps({'type': 'session.delegation.created', 'offset_ms': 4250,
-                                              'delegation': {'id': 'voice-card', 'target': 'client'}}))
+                    card_code = event['content'].split('Answer ', 1)[1].split(',', 1)[0]
+                    push([(b'\x00\x18' * 48 + b'\x00\xe8' * 48) * 20] * 4)
                     continue
                 if aside and event['content'] == 'Hermes is still working. Hermes started a tool.':
                     assert event['delegation_id'] == 'd-1'
@@ -501,15 +671,39 @@ async def test_foundry_discord_audio(capture, monkeypatch, caplog, live, tmp_pat
                 if event['content'] == 'Checking the test now.':
                     assert progress and event['delegation_id'] == 'd-1'
                     continue
-                if limited and event['delegation_id'] is None:
-                    assert 'inactivity' in event['content']
-                    limit_warning.set()
-                    continue
                 if event['delegation_id'] == 'correction':
-                    assert steering and 'passed the correction' in event['content']
+                    assert ('Real-time Transport Protocol' if side_question else 'passed the correction') in event['content']
                     correction_seen.set()
                     continue
-                assert event['delegation_id'] == ('replacement' if replacing else 'd-1' if late or not recover else None)
+                if event['delegation_id'] == 'replacement':
+                    assert ((replacing and 'Should I change' in event['content'])
+                            or (slash_followup and 'commands' in event['content']))
+                    correction_seen.set()
+                    continue
+                if recover and event['delegation_id'] is None:
+                    assert not requests
+                    assert 'say that again' in event['content']
+                    await ws.send(json.dumps({'type': 'session.delegation.created', 'offset_ms': 2610,
+                                              'delegation': {'id': 'd-1', 'target': 'client'}}))
+                    if late:
+                        await ws.send(json.dumps({'type': 'session.delegation.created', 'offset_ms': 2610,
+                                                  'delegation': {'id': 'd-1', 'target': 'client'}}))
+                    continue
+                assert event['delegation_id'] == 'd-1'
+                if normal_text:
+                    from agent.redact import redact_for_egress
+
+                    frame = event['content']
+                    assert 0 < len(frame.encode('utf-8')) <= 500
+                    assert secret not in frame
+                    normal_frames.append(frame)
+                    expected = redact_for_egress(normal_reply)
+                    assert secret not in expected
+                    assert expected.startswith(''.join(normal_frames))
+                    if ''.join(normal_frames) == expected:
+                        assert len(normal_frames) > 1
+                        delegation_reply.set()
+                    continue
                 assert event['content'] == 'Verified by Hermes.'
                 delegation_reply.set()
                 continue
@@ -520,6 +714,12 @@ async def test_foundry_discord_audio(capture, monkeypatch, caplog, live, tmp_pat
                 break
             pcm = base64.b64decode(event['audio'])
             wire.extend(pcm)
+            if card_code and pcm.strip(b'\0'):
+                await ws.send(json.dumps({'type': 'session.input_transcript.delta', 'start_ms': 3900,
+                                          'end_ms': 4100, 'delta': f'Answer {card_code}: blue bicycle'}))
+                await ws.send(json.dumps({'type': 'session.delegation.created', 'offset_ms': 4250,
+                                          'delegation': {'id': 'voice-card', 'target': 'client'}}))
+                card_code = None
             if barge and replied and b'\x00\x18' in pcm and not stop_seen.is_set():
                 await ws.send(json.dumps({'type': 'session.input_transcript.delta', 'start_ms': 4700,
                                           'end_ms': 4900, 'delta': 'Stop talking.'}))
@@ -557,14 +757,12 @@ async def test_foundry_discord_audio(capture, monkeypatch, caplog, live, tmp_pat
                 for _ in range(0 if barge else 24):
                     await ws.send(json.dumps({'type': 'session.output_audio.delta',
                                               'delta': base64.b64encode(bytes(4800)).decode()}))
-                if late:
-                    await handoff_started.wait()
-                    await ws.send(json.dumps(explicit))
-                if steering:
+                if steering or side_question:
                     await handoff_started.wait()
                     await ws.send(json.dumps({'type': 'session.input_transcript.delta',
                                               'start_ms': 3900, 'end_ms': 4100,
-                                              'delta': 'Actually, give me the short version.'}))
+                                              'delta': ('What does RTP stand for?' if side_question
+                                                        else 'Actually, give me the short version.')}))
                     await ws.send(json.dumps({'type': 'session.delegation.created', 'offset_ms': 4250,
                                               'delegation': {'id': 'correction', 'target': 'client'}}))
                 if aside:
@@ -579,10 +777,11 @@ async def test_foundry_discord_audio(capture, monkeypatch, caplog, live, tmp_pat
                                               'end_ms': 4100, 'delta': 'Please speak slower.'}))
                     await ws.send(json.dumps({'type': 'session.delegation.created', 'offset_ms': 4250,
                                               'delegation': {'id': 'style', 'target': 'client'}}))
-                if replacing:
+                if replacing or slash_followup:
                     await handoff_started.wait()
                     await ws.send(json.dumps({'type': 'session.input_transcript.delta', 'start_ms': 3900,
-                                              'end_ms': 4100, 'delta': 'What model is this?'}))
+                                              'end_ms': 4100,
+                                              'delta': '/stop' if slash_followup else 'What model is this?'}))
                     await ws.send(json.dumps({'type': 'session.delegation.created', 'offset_ms': 4250,
                                               'delegation': {'id': 'replacement', 'target': 'client'}}))
 
@@ -594,7 +793,7 @@ async def test_foundry_discord_audio(capture, monkeypatch, caplog, live, tmp_pat
             nonlocal audible_frames, latest
             while True:
                 data = mixer.read()
-                if isinstance(data, FencedPCM) and data.strip(b'\0'):
+                if isinstance(data, frame_type) and data.strip(b'\0'):
                     latest = data
                     await writer._send_fenced(data, time.monotonic() + 0.25)
                     audible_frames += 1
@@ -607,9 +806,10 @@ async def test_foundry_discord_audio(capture, monkeypatch, caplog, live, tmp_pat
             assert 43 not in receiver._decoders
             if live:
                 prompt = 'Check Pi uptime' if live == 'uptime' else 'What is the test marker?'
-                pcm = subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i',
+                pcm = (await asyncio.to_thread(subprocess.run, ['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i',
                       f'flite=text={prompt}:voice=slt', '-ar', '24000',
-                      '-ac', '1', '-f', 's16le', '-'], check=True, capture_output=True).stdout
+                      '-ac', '1', '-f', 's16le', '-'], check=True, capture_output=True)).stdout
+                assert isinstance(pcm, bytes)
                 source = upsample_24k_mono_to_48k_stereo(pcm)
             else:
                 source = b'\x00\x20' * 1920 * 10
@@ -656,10 +856,11 @@ async def test_foundry_discord_audio(capture, monkeypatch, caplog, live, tmp_pat
             await asyncio.sleep(0.6)  # Let the short reply finish draining before revocation.
             if not live:
                 assert bridge.task is not None and not bridge.task.done(), 'PCM burst killed the call'
-                await asyncio.wait_for(delegation_reply.wait(), 2)
-                assert requests == [(7, 42, 'What did we decide earlier?')] + (
-                    [(7, 42, 'What model is this?')] if replacing else [])
-                assert corrections == (['Actually, give me the short version.'] if steering else [])
+                await asyncio.wait_for(delegation_reply.wait(), 7 if progress or recover else 2)
+                assert requests == [(7, 42, 'What did we decide earlier?')]
+                assert corrections == (['Actually, give me the short version.'] if steering else
+                                       ['What does RTP stand for?'] if side_question else
+                                       ['What model is this?'] if replacing else [])
             assert len(sent) == audible_frames and not sink  # No classic Hermes turn or TTS.
             if live == 'uptime':
                 assert len(requests) == 1
@@ -706,6 +907,16 @@ async def test_foundry_discord_audio(capture, monkeypatch, caplog, live, tmp_pat
     if limited:
         assert saved['clean_close']
         assert any(e['type'] == 'idle_timeout' for e in saved['events'])
+        # Both transcript streams post in-call, not at idle teardown.
+        assert notices == [
+            '🎙️ John: *blue bicycle*',
+            '*blue bicycle*',
+            '🎙️ John: *What did we decide earlier?*',
+            'Voice will disconnect in about 1 second due to inactivity. Speak to stay connected.',
+            'Voice disconnected due to inactivity.',
+        ]
+        assert [e['type'] for e in saved['events'] if e['type'].startswith('idle_')] == [
+            'idle_warning_posted', 'idle_timeout', 'idle_disconnect_posted']
     if barge:
         cut = next(e for e in saved['events'] if e['type'] == 'playback_cut')
         assert cut['sent_frames'] >= 5 and cut['discarded_bytes'] > 0
@@ -721,9 +932,11 @@ async def test_foundry_discord_audio(capture, monkeypatch, caplog, live, tmp_pat
     if card:
         assert any(e['type'] == 'spoken_clarify_answered' for e in saved['events'])
         assert not any(e['type'] == 'hermes_request_superseded' for e in saved['events'])
-    for side, fragments in bridge.transcripts.items():
-        assert fragments
-        assert [tuple(e['fragment']) for e in saved['events'] if e['type'] == side] == fragments
+    for side in ('input', 'output'):
+        assert any(e['type'] == side and e['fragment'][2] for e in saved['events'])
     if not live:
-        assert any(e['type'] == 'commentary_sent' and e['content'] == ('And we are done.' if streaming else 'Verified by Hermes.')
-                   for e in saved['events'])
+        sent = [e['content'] for e in saved['events'] if e['type'] == 'commentary_sent' and e['delegation_id'] == 'd-1']
+        if normal_text:
+            assert sent == normal_frames
+        else:
+            assert (' And we are done.' if streaming else 'Verified by Hermes.') in sent

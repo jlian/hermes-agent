@@ -208,6 +208,35 @@ async def _leave_and_rejoin(adapter):
     return new_client
 
 
+@pytest.mark.asyncio
+async def test_leave_clears_sdk_registration_during_voice_reconnect():
+    adapter, _ = _listening_adapter()
+    old = adapter._voice_clients[_GUILD]
+    old.is_connected = lambda: False
+    sdk_voice_clients = {_GUILD: old}
+
+    async def disconnect(*, force=False):
+        if force or old.is_connected():
+            sdk_voice_clients.pop(_GUILD)
+
+    old.disconnect = AsyncMock(side_effect=disconnect)
+    replacement = _ConnectedVoiceClient(900)
+
+    async def connect():
+        if _GUILD in sdk_voice_clients:
+            raise RuntimeError('Already connected to a voice channel.')
+        return replacement
+
+    channel = SimpleNamespace(id=900, guild=SimpleNamespace(id=_GUILD), connect=connect)
+    adapter._client = MagicMock()
+    adapter._voice_live_calls = None
+    await adapter.leave_voice_channel(_GUILD)
+    with patch('plugins.platforms.discord.adapter.DISCORD_AVAILABLE', True), patch.object(VoiceReceiver, 'start'):
+        assert await adapter.join_voice_channel(channel, text_channel_id=700)
+    old.disconnect.assert_awaited_once_with(force=True)
+    assert adapter._voice_clients[_GUILD] is replacement
+
+
 @pytest.fixture
 def chained_call():
     adapter, _ = _listening_adapter()

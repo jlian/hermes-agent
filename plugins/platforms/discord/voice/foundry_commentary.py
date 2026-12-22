@@ -32,6 +32,10 @@ class LiveCommentaryQueue:
         if self._since is not None:
             self._heard = True
 
+    @property
+    def has_pending_audio(self) -> bool:
+        return self._since is not None or bool(self._queue)
+
     def keep_only(self, delegation_id: str | None) -> None:
         self._queue[:] = [item for item in self._queue if item[0] == delegation_id]
 

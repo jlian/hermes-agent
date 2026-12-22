@@ -14,20 +14,19 @@ class ReplySpeechStream:
         self.prefix = ''
 
     def remaining(self, text):
-        if self.prefix and (text == self.prefix or text.startswith(self.prefix + ' ')):
-            return text[len(self.prefix):].lstrip()
+        if self.prefix and text.startswith(self.prefix):
+            return text[len(self.prefix):]
         return text
 
     def snapshot(self, text):
         if not text or len(text) > 800 or not _PLAIN.fullmatch(text):
             return ''
-        text = ' '.join(text.split())
-        if self.prefix and not text.startswith(self.prefix + ' '):
+        if self.prefix and not text.startswith(self.prefix):
             return ''
         from .spoken_turn import _might_split_registered_value, scrub_spoken_text
 
         text = scrub_spoken_text(text, through=len(text))
-        if not text or (self.prefix and not text.startswith(self.prefix + ' ')):
+        if not text or (self.prefix and not text.startswith(self.prefix)):
             return ''
         ends = list(_SENTENCE_END.finditer(text))
         if not ends:

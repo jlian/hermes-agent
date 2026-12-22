@@ -660,6 +660,15 @@ class VoiceReceiver:
             epoch = self._sync_capture_epoch()
             return epoch, self._pause_epoch, self._poll_pcm_locked(True)
 
+    def chained_backlog_bytes(self, user_id: int) -> int:
+        """Unread PCM for a currently granted speaker; don't consume the stream."""
+        with self._lock:
+            self._sync_capture_epoch()
+            if self._paused or user_id not in self._capture_grants:
+                return 0
+            return sum(len(buf) - self._stream_offsets.get(ssrc, 0) for ssrc, buf in self._buffers.items()
+                       if self._capture_speaker.get(ssrc) == self._ssrc_to_user.get(ssrc) == user_id)
+
     def _poll_pcm_locked(self, chained: bool) -> list[ChainedPCM]:
         now = time.monotonic()
         out = []

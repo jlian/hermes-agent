@@ -832,9 +832,9 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
             # platform-limit check (_len_fn is for overflow).  It must not
             # override an active flood backoff: while a refusal is being
             # waited out, only the (server-requested) interval may fire an edit.
-            should_edit = bool((elapsed >= self._current_edit_interval and self._accumulated)
-                               or (len(self._accumulated) >= self.cfg.buffer_threshold
-                                   and not self._flood_strikes))
+            from gateway.stream_edit import edit_due
+            should_edit = edit_due(elapsed, len(self._accumulated), self._current_edit_interval,
+                                   self.cfg.buffer_threshold, backing_off=bool(self._flood_strikes))
         # Defer mid-stream edits while the buffer could still resolve to a silence
         # marker ("NO"→"NO_REPLY"), or a reply's last line could still become a trailing one
         # ("answer\n\nNO"); got_done always resolves the buffer.

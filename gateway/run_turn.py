@@ -251,7 +251,14 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             )
             if _intentional_silence:
                 self._hmwa_pause_typing_after_silence(event, source)
-            response = self._usage_window_chat_wording(agent_result, self._hmwa_prepend_reasoning(agent_result, response, source, _intentional_silence))
+            delivery_event = event._queued_voice_reply_event or event
+            consult_event = delivery_event._folded_voice_reply_event or delivery_event
+            foundry = (consult_event.source.platform is Platform.DISCORD and consult_event.voice_consult
+                       and isinstance(consult_event._voice_call_generation, str))
+            voice_response = response if foundry else None
+            if not foundry or delivery_event.voice_text_mirror:
+                response = self._hmwa_prepend_reasoning(agent_result, response, source, _intentional_silence)
+            response = self._usage_window_chat_wording(agent_result, response)
             _footer_line = self._hmwa_runtime_footer_line(agent_result, source, _turn_seconds)
             from gateway.runtime_footer import FooteredReply  # streamed: the footer goes out as a trailing send instead
             if _footer_line and response and not agent_result.get("already_sent") and not _intentional_silence:
@@ -278,7 +285,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 display_kind=prepared.persist_user_display_kind, reply_expected=event.reply_expected)
             return await self._deliver_turn_response_then_limit_offer(
                 event, source, session_entry, session_key, run_generation,
-                agent_result, agent_messages, response, _footer_line, _intentional_silence,
+                agent_result, agent_messages, response, _footer_line, _intentional_silence, voice_response=voice_response,
             )
 
         except _VoiceCallEnded:
@@ -1544,6 +1551,15 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             display_kind=turn_ctx.persist_user_display_kind, reply_expected=turn_ctx.reply_expected)
         # Failed turns deliver their text but never their attachments (completed-turn parity).
         _deliver_media = not _delivery_result.get("failed")
+        foundry_event = turn_ctx.foundry_call_event
+        if foundry_event is not None:
+            self._complete_foundry_voice_turn(adapter, foundry_event._folded_voice_reply_event or foundry_event,
+                                              first_response, _delivery_result)
+            if not foundry_event.voice_text_mirror:
+                if _deliver_media:
+                    first_response = ""  # Continue the queue without a duplicate public Hermes reply.
+                elif _delivery_result.get("partial"):
+                    first_response = self._hmwa_failed_turn_notice(_delivery_result)
         if first_response:
             logger.info(
                 "Queued follow-up for session %s: final text delivery confirmed; delivering explicit media before continuing."
@@ -1613,6 +1629,8 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             # registration after it would never run and the bubbles stayed up.
             register_bubble_cleanup(response, turn_ctx)
             await self._run_agent_deliver_first_response(turn_ctx, adapter, response, result, stream_task)
+        elif foundry_event := turn_ctx.foundry_call_event:
+            self._complete_foundry_voice_turn(adapter, foundry_event._folded_voice_reply_event or foundry_event, '', result)
 
         if pending_event is not None and self._chained_voice_event_is_stale(pending_event):
             return result
@@ -2086,7 +2104,9 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         # Periodic "still working" notifications so the user knows the agent hasn't died.
         _executor_task_holder: list = [None]  # bound once the executor future exists (see below)
         _notify_task = (
-            None if (scheduled_heartbeat or turn_ctx.mute_notification_reply or not automatic_notices_allowed(source))
+            None if (scheduled_heartbeat or turn_ctx.mute_notification_reply
+                     or (turn_ctx.foundry_call_event is not None and turn_ctx.voice_consult_silent)
+                     or not automatic_notices_allowed(source))
             else spawn(self._run_agent_notify_long_running(disp, turn_ctx, _executor_task_holder))
         )
 
