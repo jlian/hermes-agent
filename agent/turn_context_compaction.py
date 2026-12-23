@@ -131,6 +131,7 @@ def run_turn_start_compaction(
     agent: Any, *, messages: list[dict[str, Any]], system_message: Optional[str],
     active_system_prompt: Optional[str], conversation_history: Optional[list[dict[str, Any]]],
     current_turn_user_idx: int, user_message: Any, effective_task_id: str,
+    model_route_changed: bool = False,
 ) -> CompactionOutcome:
     """Idle compaction, preflight compression (or the uncompressed guard), then the cold-cache prune."""
     out = CompactionOutcome(
@@ -140,7 +141,10 @@ def run_turn_start_compaction(
     # A Stop during the idle pass skips preflight; the loop's first iteration ends the turn interrupted.
     if _idle_compaction(agent, out, system_message, user_message, effective_task_id):
         return out
-    _preflight_compression(agent, out, system_message, user_message, effective_task_id)
+    _preflight_compression(
+        agent, out, system_message, user_message, effective_task_id,
+        model_route_changed=model_route_changed,
+    )
     from agent.turn_proactive_prune import turn_start_cold_prune
 
     turn_start_cold_prune(agent, out, effective_task_id)
@@ -284,7 +288,7 @@ def _codex_native_auto_compaction(agent: Any) -> bool:
 
 def _preflight_compression(
     agent: Any, out: CompactionOutcome, system_message: Optional[str], user_message: Any,
-    effective_task_id: str,
+    effective_task_id: str, *, model_route_changed: bool = False,
 ) -> None:
     """Preflight context compression; the cheap pre-check gates the full estimate
     (see ``_should_run_preflight_estimate`` for the OR semantics)."""
@@ -323,6 +327,20 @@ def _preflight_compression(
     _preflight_deferred = not getattr(agent, "_request_pressure_anchored", False) and getattr(
         _compressor, "should_defer_preflight_to_real_usage", lambda _tokens: False
     )(_preflight_tokens)
+    if (
+        _preflight_deferred
+        and model_route_changed
+        and _preflight_tokens >= _compressor.threshold_tokens
+        and not getattr(_compressor, "awaiting_real_usage_after_compression", False)
+        and not getattr(agent, "_turn_origin", None)
+        and agent.model == "glimmer-local"
+    ):
+        from agent.prompt_cache_clock import _tomahawk_local_cache
+
+        if _tomahawk_local_cache(agent.provider, agent.base_url or ""):
+            # This route has expensive cold prefill. On a confirmed route change,
+            # prefer one summary over paying to read the old history just to measure it.
+            _preflight_deferred = False
     _codex_native_auto = _codex_native_auto_compaction(agent)
 
     if not _preflight_deferred:

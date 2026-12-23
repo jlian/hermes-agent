@@ -1399,8 +1399,9 @@ def build_turn_context(
     # System prompt is cached per session for prefix caching. A warm agent (kept across turns)
     # first adopts any `hermes sessions refresh-prompts` request recorded since it set its prompt.
     refresh_warm_prompt(agent, system_message, conversation_history)
+    model_route_changed = False
     if agent._cached_system_prompt is None:
-        restore_or_build_system_prompt(agent, system_message, conversation_history)
+        model_route_changed = restore_or_build_system_prompt(agent, system_message, conversation_history) is True
     active_system_prompt = agent._cached_system_prompt
     # `/delegation <backend> --now`: after the pin restore, so a fresh agent rebuilds too.
     from agent.delegation_backends import apply_requested_tool_rebuild
@@ -1444,7 +1445,7 @@ def build_turn_context(
         agent, messages=messages, system_message=system_message,
         active_system_prompt=active_system_prompt, conversation_history=conversation_history,
         current_turn_user_idx=current_turn_user_idx, user_message=user_message,
-        effective_task_id=effective_task_id,
+        effective_task_id=effective_task_id, model_route_changed=model_route_changed,
     )
     messages = compaction.messages
     active_system_prompt = compaction.active_system_prompt

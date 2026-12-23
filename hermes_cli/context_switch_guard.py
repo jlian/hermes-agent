@@ -112,7 +112,7 @@ def merge_preflight_compression_warning(
         f"Session is ~{estimate:,} tokens; "
         f"{result.new_model} allows {new_ctx:,} "
         f"(auto-compress at ~{new_threshold:,}). "
-        f"Your next message will run preflight compression before the model replies.")
+        f"Your next message may run preflight compression. Some routes need a token count from the first reply before compressing.")
     _append_warning(result, "".join(parts))
 
 

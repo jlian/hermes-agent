@@ -286,6 +286,13 @@ def _ends(coverage: dict[str, float]) -> tuple[Optional[float], Optional[float]]
     return (min(coverage.values()), max(coverage.values())) if coverage else (None, None)
 
 
+def _tomahawk_local_cache(provider: str, base_url: str) -> bool:
+    # Tomahawk uses a public-shaped HTTPS name with private LAN DNS. Keep
+    # this exception in cache policy, not the general endpoint classifier.
+    return (base_url.rstrip('/') == 'https://llm.tomahawk.jlian.co/v1'
+            and provider in ('custom', 'tomahawk', 'custom:tomahawk'))
+
+
 def _estimated_end(coverage: dict[str, float], *, provider: str, base_url: str, retention: Any, at: float,
                    previous: Optional[CacheEvent], carried: bool, idle_from: float) -> Optional[float]:
     """When the entry is treated as gone: for a local endpoint, the managed server's unload counted from
@@ -297,7 +304,7 @@ def _estimated_end(coverage: dict[str, float], *, provider: str, base_url: str, 
     stays local: the OpenAI-spec renewal is only a guess there, and pruning on it broke warm 1h entries."""
     from agent.model_metadata import is_local_endpoint
 
-    if not coverage:
+    if not coverage or _tomahawk_local_cache(provider, base_url):
         return None
     if is_local_endpoint(base_url) and declared_cache_spec(provider, base_url) is None:
         return _managed_unload_end(base_url, max(at, idle_from))
@@ -737,9 +744,10 @@ def _unknown(reason: str, event: Optional[CacheEvent] = None) -> CacheWindow:
 
 def _window(event: CacheEvent) -> CacheWindow:
     # No estimated end with a guarantee: a local endpoint, warm until evicted, never cold on the clock.
-    if event.confidence == UNKNOWN or (event.estimated_until is None and event.guaranteed_until is None):
+    estimated = None if _tomahawk_local_cache(*event.destination[:2]) else event.estimated_until
+    if event.confidence == UNKNOWN or (estimated is None and event.guaranteed_until is None):
         return _unknown(event.reason, event)
-    return CacheWindow(event.guaranteed_until, event.estimated_until, event.tier, event.confidence, event.reason,
+    return CacheWindow(event.guaranteed_until, estimated, event.tier, event.confidence, event.reason,
                        event.sent_at, dict(event.coverage))
 
 
