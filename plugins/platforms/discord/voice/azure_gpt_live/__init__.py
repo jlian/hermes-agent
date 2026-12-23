@@ -10,6 +10,7 @@ Modules:
 - ``handoff``: routing a bound delegation to a native card, a follow-up, or a new Hermes turn.
 - ``idle``: call inactivity and delegated-work limits.
 - ``trace``: the private per-session diagnostic trace.
+- ``stall``: records what held the event loop or interpreter while speech was due.
 - ``session``: one provider WebSocket session and how it ended.
 - ``bridge``: ``FoundryInput``, the gateway/adapter contract and recovery across sessions.
 """

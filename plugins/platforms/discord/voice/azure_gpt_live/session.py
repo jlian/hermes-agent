@@ -24,6 +24,7 @@ from .handoff import Handoffs
 from .idle import IdleAction, VoiceIdleTimer
 from .mic import MAX_PENDING_BYTES, MicOverrun, MicPump
 from .playout import Playout, PlayoutStalled
+from .stall import StallWatch
 from .trace import VoiceTrace
 from .wire import (Closed, DelegationCreated, OutputAudio, ProtocolError, ProviderError, Started, Transcript,
                    client_event, parse)
@@ -126,6 +127,8 @@ class ProviderSession:
         bridge = self.bridge
         if not bridge.current() or not self.playout.reserve(bridge.current):
             raise RuntimeError('Foundry could not reserve the call mixer')
+        watch = StallWatch(self.loop, self.trace)
+        watch.start()
         try:
             async with connect(bridge.url, additional_headers={'api-key': self.key},
                                open_timeout=6, close_timeout=1) as ws:
@@ -140,6 +143,7 @@ class ProviderSession:
                 raise RuntimeError('Foundry WebSocket did not start') from None
             return outcome
         finally:
+            watch.stop()
             self.closing = True
             self.playout.stop()
             await self.handoffs.cancel()

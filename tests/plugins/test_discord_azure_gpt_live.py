@@ -341,6 +341,28 @@ async def test_mic_pump_sends_caller_speech_through_event_loop_stalls():
     assert pump.backlog_bytes() < 48_000 // 2
 
 
+@pytest.mark.asyncio
+async def test_stall_watch_names_the_code_holding_the_call_loop():
+    from plugins.platforms.discord.voice.azure_gpt_live.stall import StallWatch
+
+    events = []
+    watch = StallWatch(asyncio.get_running_loop(), lambda kind, **fields: events.append((kind, fields)))
+    watch.start()
+
+    def hold_the_loop():
+        time.sleep(.4)
+
+    try:
+        await asyncio.sleep(.1)
+        hold_the_loop()
+        await asyncio.sleep(.2)
+    finally:
+        watch.stop()
+    stacks = [fields['stack'] for kind, fields in events if kind == 'loop_stall_stack']
+    assert stacks and any('hold_the_loop' in line for line in stacks[0])
+    assert any(kind == 'loop_stall' and fields['ms'] >= 300 for kind, fields in events)
+
+
 def test_playout_from_a_closed_session_never_reaches_the_next_one():
     from plugins.platforms.discord.voice.azure_gpt_live.playout import Playout
 
