@@ -92,7 +92,6 @@ class VoiceReceiver:
         self._capture_socket = getattr(getattr(voice_client, "_connection", None), "ws", None)
         self._capture_udp = getattr(getattr(voice_client, "_connection", None), "socket", None)
         self._capture_channel = getattr(getattr(voice_client, "channel", None), "id", None)
-        self._capture_dave = (None, None)
         # Opus decoder per SSRC (each user needs own decoder state)
         self._decoders: dict[int, _OpusDecoder] = {}
         # Don't capture while the bot speaks. A depth, not a flag: an ack and a reply can overlap,
@@ -313,9 +312,9 @@ class VoiceReceiver:
                 elif chained and not receiver_self._running and (op in (4, 22, 24) or immediate_transition):
                     with receiver_self._lock:
                         receiver_self._sync_capture_epoch()
-                        # The first description completes this very handshake. Later
-                        # key/epoch changes must not inherit its speaker metadata.
-                        if op != 4 or described_ws is ws:
+                        # The first description completes this very handshake; a repeat on the same
+                        # socket is a new transport session. DAVE epochs keep SPEAKING (see above).
+                        if op == 4 and described_ws is ws:
                             receiver_self._ssrc_to_user.clear()
                     if op == 4:
                         described_ws = ws
@@ -779,17 +778,8 @@ class VoiceReceiver:
             self._discard_pending_locked()
             if self.chained_input:
                 self._ssrc_to_user.clear()
-                self._capture_dave = (None, None)
-        if self.chained_input:
-            # discord.py delivers MLS commits/welcomes outside the JSON hook.
-            # The first welcome establishes DAVE; subsequent epoch changes revoke capture.
-            session = getattr(connection, "dave_session", None)
-            epoch = getattr(session, "epoch", None)
-            old_session, old_epoch = self._capture_dave
-            if old_epoch is not None and (session is not old_session or epoch != old_epoch):
-                self._discard_pending_locked()
-                self._ssrc_to_user.clear()
-            self._capture_dave = (session, epoch)
+        # A DAVE epoch change (anyone joining or leaving) keeps the SSRC map: the voice server
+        # assigns SSRCs, not MLS, and Discord never resends SPEAKING for an unchanged stream.
         return self._capture_epoch
 
     # --- PCM -> WAV conversion (for Whisper STT) ---

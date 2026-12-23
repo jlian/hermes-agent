@@ -145,10 +145,20 @@ async def test_handshake_speaking_survives_start_but_not_reconnect_or_rekey(capt
             await push(42, frames(30, 500), rekey)
             await chained.poll()
             assert chained.stream is not None
+            # Anyone joining or leaving commits a new MLS epoch. SSRCs are unchanged and Discord
+            # does not resend SPEAKING, so the caller must stay audible across it.
+            stream = chained.stream
             await conn.ws.received_binary_message(struct.pack('>HBH', 1, 29, 0) + b'synthetic')
-            await push(42, frames(30, 600), rekey)
+            assert dave.epoch == 6
+            later = frames(30, 600)
+            await push(42, later, rekey)
             await chained.poll()
-            assert chained.stream is None and not receiver._decoders, 'MLS rekey retained old capture'
+            assert chained.stream is not None, 'MLS epoch change made the caller inaudible'
+            heard = b''
+            for queue in {id(stream.queue): stream.queue, id(chained.stream.queue): chained.stream.queue}.values():
+                while not queue.empty():
+                    heard += queue.get_nowait()
+            assert heard.endswith(b''.join(later))
             assert not sink
     finally:
         receiver.stop()
