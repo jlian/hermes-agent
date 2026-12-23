@@ -11,7 +11,11 @@ from aiohttp import ClientError
 
 CAPTION_PREFIX = '[Voice] '
 CAPTION_MIC = '🎙️'
-CAPTION_GAP_MS = 900
+CAPTION_ASSISTANT = '🤖'
+# Matches openai/openai-live-console: GPT-Live transcript fragments follow audio
+# cadence, not turns, so grouping is a display heuristic.
+CAPTION_GAP_MS = 1800
+CAPTION_GROUP_GAP_MS = 7000
 CAPTION_EMOJI = re.compile(r'<a?:[a-zA-Z0-9_]{2,32}:[0-9]{17,20}>')
 log = logging.getLogger(__name__)
 
@@ -22,12 +26,13 @@ def is_caption_message(message):
         return True
     flags = getattr(message, 'flags', None)
     return bool(flags and flags.suppress_notifications and flags.suppress_embeds and text.endswith('*')
-                and (text.startswith(('*', f'{CAPTION_MIC} ')) or CAPTION_EMOJI.match(text)))
+                and (text.startswith(('*', f'{CAPTION_MIC} ', f'{CAPTION_ASSISTANT} ')) or CAPTION_EMOJI.match(text)))
 
 
 @dataclass(eq=False)
 class _Caption:
     side: str
+    start_ms: int
     end_ms: int
     raw: str = ''
     seen: int = 0
@@ -39,19 +44,21 @@ class _Caption:
     nonce: str | None = None
     nonce_at: float = 0
     failures: int = 0
+    show_avatar: bool | None = None
 
 
 class LiveCaptions:
     """Publish provider fragments by speaker, independently of audio playout."""
 
     def __init__(self, client, guild_id, text_id, owner_id, *, config, is_current, on_post,
-                 caller_emoji=None):
+                 caller_emoji=None, assistant_emoji=None):
         self.client, self.guild_id, self.text_id, self.owner_id = client, guild_id, text_id, owner_id
         self.is_current, self.on_post = is_current, on_post
         self.pending = deque()
         self.active = {}
-        self.caller_emoji = (caller_emoji if isinstance(caller_emoji, str) and CAPTION_EMOJI.fullmatch(caller_emoji)
-                             else None)
+        self.avatars = {side: emoji for side, emoji in (('input', caller_emoji), ('output', assistant_emoji))
+                        if isinstance(emoji, str) and CAPTION_EMOJI.fullmatch(emoji)}
+        self.last_posted: _Caption | None = None
         self.interval = max(.2, config.edit_interval)
         self.threshold = max(1, config.buffer_threshold)
         self.last = float('-inf')
@@ -66,7 +73,7 @@ class LiveCaptions:
         if new_phrase and any(char.isalnum() for char in delta):
             if segment is not None:
                 segment.sealed = True
-            segment = self.active[side] = _Caption(side, end_ms)
+            segment = self.active[side] = _Caption(side, start_ms, end_ms)
             self.pending.append(segment)
         elif segment is None:
             return  # Orphan punctuation or whitespace cannot open a post.
@@ -126,19 +133,25 @@ class LiveCaptions:
             if caller is None:
                 self.disabled = True
                 return
+            if head.show_avatar is None:
+                previous = self.last_posted
+                head.show_avatar = (previous is None or previous.side != head.side
+                                    or head.start_ms - previous.end_ms >= CAPTION_GROUP_GAP_MS)
             prefix = ''
-            if head.side == 'input' and self.caller_emoji:
-                prefix = f'{self.caller_emoji} '
-            elif head.side == 'input':
+            if head.show_avatar and (avatar := self.avatars.get(head.side)):
+                prefix = f'{avatar} '
+            elif head.show_avatar and head.side == 'input':
                 name = ' '.join(redact_for_egress(caller.display_name, urls=True).split())
                 prefix = f'{CAPTION_MIC} {discord.utils.escape_markdown(name)}: '
+            elif head.show_avatar:
+                prefix = f'{CAPTION_ASSISTANT} '
             safe, end = redact_settled(raw, '', done=sealed)
             safe = redact_for_egress(safe[:end], urls=True).strip()
             escape = discord.utils.escape_markdown
             # Keep full chunks in place; only the newest chunk is editable.
-            width = 2000 - utf16_len(prefix) - 2
             tail = safe[head.offset:]
             while tail:
+                width = 2000 - utf16_len(prefix) - 2
                 chunk = fit_prefix(tail, width, lambda text: utf16_len(escape(text)), suffix='')
                 if not any(char.isalnum() for char in chunk):
                     break  # Never post a punctuation-only rollover.
@@ -156,6 +169,7 @@ class LiveCaptions:
                         return
                     head.message = await asyncio.wait_for(_send_quiet(channel, content, nonce=head.nonce), 3)
                     head.shown = getattr(head.message, 'content', content)
+                    self.last_posted = head
                     self.on_post(head.message)
                 if head.shown != content:
                     if self.disabled or _bound_caller(channel, self.owner_id, self.is_current) is None:
@@ -172,6 +186,8 @@ class LiveCaptions:
                     head.offset += len(chunk)
                     head.message = None
                     head.nonce = None
+                    head.show_avatar = False
+                    prefix = ''
                 else:
                     break
             head.seen = len(raw)

@@ -303,18 +303,14 @@ class GatewayVoiceMixin(GatewayVoiceRealtimeMixin):
             return t("gateway.voice.channel_join_permissions")
         self._apply_voice_mode(adapter, self._voice_key_for_source(event.source),
                                event.source.chat_id, "voice_only" if azure_gpt_live else "all")
+        joined, _, usage = t("gateway.voice.channel_joined", name=voice_channel.name).partition("\n")
+        if azure_gpt_live:
+            return f"{joined}\n{t('gateway.voice.channel_foundry_disclosure')}"
         # Say which voice pipeline actually engaged: Grok Voice falls back to classic silently
         # (deps, credential, config); otherwise the only evidence is a log line.
         session_for = getattr(adapter, "voice_realtime_session", None)
         live = not azure_gpt_live and callable(session_for) and session_for(guild_id) is not None
         pipeline = t("gateway.voice.channel_pipeline_supervisor" if live else "gateway.voice.channel_pipeline_classic")
-        if azure_gpt_live:
-            pipeline = ("Foundry GPT-Live: your mic, spoken replies, and a short slice of recent text from this chat "
-                        "go through Azure. Requests handed to Hermes use this text chat. A private text transcript of "
-                        "the call is saved on the Pi. As speech settles, captions are posted here, "
-                        "visible to anyone who can read this chat. "
-                        "/voice leave ends it.")
-        joined, _, usage = t("gateway.voice.channel_joined", name=voice_channel.name).partition("\n")
         return "\n".join(part for part in (joined, pipeline, usage) if part)
 
     async def _handle_voice_channel_leave(self, event: MessageEvent) -> str:

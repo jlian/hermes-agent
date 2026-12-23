@@ -52,6 +52,25 @@ class FencedVoiceClient(discord.VoiceClient):
     """Use the stock AudioPlayer, packet writer and encryption, with a guarded send seam."""
 
     _playout_epoch = None
+    track_speech_activity = False
+    _last_audible_packet = float('-inf')
+    _speaking_signal = None
+
+    async def sync_speaking_indicator(self) -> None:
+        ws = self._connection.ws
+        if not self.is_connected():
+            return
+        active = time.monotonic() - self._last_audible_packet < .12
+        signal = (ws, active)
+        if signal == self._speaking_signal:
+            return
+        try:
+            async with asyncio.timeout(.5):
+                await ws.speak(discord.SpeakingState.voice if active else discord.SpeakingState.none)
+        except (discord.ConnectionClosed, OSError, TimeoutError):
+            logger.debug("Discord speaking indicator update failed", exc_info=True)
+        else:
+            self._speaking_signal = signal
 
     async def on_voice_state_update(self, data, /) -> None:
         channel_id = data["channel_id"]
@@ -61,6 +80,10 @@ class FencedVoiceClient(discord.VoiceClient):
 
     def send_audio_packet(self, data: bytes, *, encode: bool = True) -> None:
         if not isinstance(data, FencedPCM):
+            if self.track_speech_activity and encode:
+                samples = memoryview(data).cast('h')
+                if samples and (max(samples) > 96 or min(samples) < -96):
+                    self._last_audible_packet = time.monotonic()
             return super().send_audio_packet(data, encode=encode)
 
         pause = _MIN_SPEECH_PACKET_SPACING - (time.monotonic() - getattr(self, '_last_speech_handoff', 0))

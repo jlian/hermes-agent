@@ -881,12 +881,21 @@ to keep the normal Grok/classic selection. Restart the gateway after changing th
 The caller must be the only human in the room. Azure receives mic audio and a bounded slice
 of recent visible text from the initiating chat. Hermes runs real work in that chat, and casual
 exchanges produce quiet, italicized captions there during the call. Each speaker's caption is
-edited independently, even when they overlap. A gap of at least 900 ms in that speaker's
-provider transcript starts a new message when they next speak. The caller has a microphone
-icon and display name by default; the assistant has no label. A private diagnostic text trace is
+edited independently, even when they overlap. A gap of at least 1.8 seconds in a speaker's
+transcript starts a new message. The first message from a speaker, a change of speaker, or a pause
+of at least seven seconds shows their icon. The default icons are a microphone and display name
+for the caller and a robot for the bot. To use custom avatars, map each Discord user or bot ID to a
+custom emoji in `discord.azure_gpt_live.caption_emojis`. For a round avatar, upload an emoji with a
+circular crop and transparent corners; Discord doesn't round inline emoji.
+A private diagnostic text trace is
 saved on the gateway host. The bridge warns and hangs up after two minutes without caller
 activity, with no fixed client-side call duration or automatic rejoin. GPT-Live greets the
 caller when a call starts.
+
+If the Azure socket drops, Hermes can reconnect within the same Discord call without
+greeting again or restarting delegated work. It also retries any part of a completed
+reply it had not yet sent to Azure. Audio already sent to Azure may not have played
+before the connection dropped; the text thread still has the full result.
 
 Set `standby: true` under `discord.azure_gpt_live` to park an idle call instead of hanging up:
 

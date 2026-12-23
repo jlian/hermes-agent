@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections import deque
 from dataclasses import replace
 
 from ..foundry_cards import is_spoken_card_reply
@@ -62,14 +63,19 @@ class Handoffs:
         await asyncio.gather(*workers, return_exceptions=True)
 
     async def speak(self, delegation_id: str | None, text: str) -> None:
-        session = self.session
         for frame in commentary_frames(text):
-            if not session.running() or not self.bridge._speaker_allowed(self.bridge.owner):
+            if not await self._speak_frame(delegation_id, frame):
                 return
-            await session.send('session.commentary.append', event_id=session.next_event_id('commentary'),
-                               delegation_id=delegation_id, content=frame)
-            session.last_commentary = session.loop.time()
-            session.trace('commentary_sent', delegation_id=delegation_id, content=frame)
+
+    async def _speak_frame(self, delegation_id: str | None, frame: str) -> bool:
+        session = self.session
+        if not session.running() or not self.bridge._speaker_allowed(self.bridge.owner):
+            return False
+        await session.send('session.commentary.append', event_id=session.next_event_id('commentary'),
+                           delegation_id=delegation_id, content=frame)
+        session.last_commentary = session.loop.time()
+        session.trace('commentary_sent', delegation_id=delegation_id, content=frame)
+        return True
 
     async def _handle(self, event: DelegationCreated) -> None:
         session, bridge = self.session, self.bridge
@@ -186,41 +192,39 @@ class Handoffs:
     async def _resume(self, pending) -> None:
         session = self.session
         self.active_turn, self.active_delegation = pending, None
-        note = RESUMED.format(request=pending[1][:200])
-        await session.send('session.thinking.append', event_id=session.next_event_id('resumed'),
-                           delegation_id=None, content=note)
-        session.trace('thinking_sent', delegation_id=None, content=note)
+        if not pending[2].done():
+            note = RESUMED.format(request=pending[1][:200])
+            await session.send('session.thinking.append', event_id=session.next_event_id('resumed'),
+                               delegation_id=None, content=note)
+            session.trace('thinking_sent', delegation_id=None, content=note)
         await self._finish_turn(pending, None)
 
     async def _finish_turn(self, owned, delegation_id: str | None) -> None:
         bridge, session = self.bridge, self.session
-        reply = None
-        keep = False
-        try:
-            # Shielded: cancelling this session's worker must not cancel the turn's result.
-            reply = await asyncio.shield(owned[2])  # Bounded by the call's work limit, not a second timer.
-            if bridge.pending_turn is not owned:
-                return
+        # Shielded: cancelling this session's worker must not cancel the turn's result.
+        reply = await asyncio.shield(owned[2])  # Bounded by the call's work limit, not a second timer.
+        if bridge.pending_turn is not owned:
+            return
+        if bridge.pending_reply_frames is None:
             await self.flush_updates()
             if bridge.pending_turn is not owned:
                 return
             session.trace('hermes_reply_ready', delegation_id=delegation_id)
-            reply = self.reply_stream.remaining(reply)
-        except asyncio.CancelledError:
-            # A provider reset does not stop Hermes: the next session resumes this turn.
-            keep = session.closing and bridge.pending_turn is owned
-            raise
-        finally:
-            if not keep:
-                self._release(owned)
-        if reply:
-            await self.speak(delegation_id, reply)
+            bridge.pending_reply_frames = deque(commentary_frames(self.reply_stream.remaining(reply)))
+        frames = bridge.pending_reply_frames
+        # Keep unsent frames with the Discord call, not the provider socket.
+        while frames:
+            if not await self._speak_frame(delegation_id, frames[0]):
+                return
+            frames.popleft()
+        self._release(owned)
 
     def _release(self, owned) -> None:
         if self.active_turn is owned:
             self.active_turn = self.active_delegation = None
         if self.bridge.pending_turn is owned:
             self.bridge.pending_turn = None
+            self.bridge.pending_reply_frames = None
 
     def _quiet_for(self, seconds: float) -> bool:
         session = self.session

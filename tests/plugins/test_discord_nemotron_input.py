@@ -102,6 +102,23 @@ def test_socket_thread_burst_is_kept_while_the_loop_is_busy(capture):
     assert frame.exact and frame.pcm == b''.join(burst)
 
 
+def test_gpt_live_keeps_streaming_past_batch_clip_limit(capture):
+    from plugins.platforms.discord.voice.azure_gpt_live.bridge import FoundryInput
+
+    adapter, receiver, _, push, _, _ = capture
+    FoundryInput(adapter, 7, receiver, 42, url='', deployment='test')
+    receiver.set_chained_capture(True)
+    receiver.update_capture_grants(frozenset({42}))
+    chunk = frames(50)
+    expected = b''.join(chunk)
+    for second in range(32):
+        push(chunk)
+        assert receiver.chained_backlog_bytes(42) == len(expected)
+        _, _, [frame] = receiver.poll_chained_pcm()
+        assert (frame.offset, frame.pcm) == (second * len(expected), expected)
+        assert receiver.chained_backlog_bytes(42) == 0
+
+
 @pytest.mark.asyncio
 async def test_real_receiver_streams_exact_pcm_before_commit(capture, monkeypatch, tmp_path):
     from plugins.platforms.discord.voice import nemotron

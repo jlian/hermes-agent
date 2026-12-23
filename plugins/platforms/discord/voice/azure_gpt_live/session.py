@@ -204,7 +204,7 @@ class ProviderSession:
         try:
             done, _ = await asyncio.wait((*tasks, reader), return_when=asyncio.FIRST_COMPLETED)
             self.closing = True  # Fence late provider events before awaiting cleanup.
-            first = next(iter(done))
+            first = reader if reader in done else next(iter(done))
             outcome = await self._finished(first, tasks.get(first, 'reader'))
             await self._close(reader)
             return outcome
@@ -224,8 +224,8 @@ class ProviderSession:
         if name == 'reader':
             if self.close_ack.is_set():
                 return Outcome.TRANSPORT_LOST if self.closed_reason == 'connection_lost' else Outcome.PROVIDER_ENDED
-            if self.running():
-                raise BridgeFailure('socket_eof')
+            if not self.bridge.stop_requested.is_set() and self.bridge.current():
+                return Outcome.TRANSPORT_LOST
         if name == 'control' and isinstance(task.result(), Outcome):
             return task.result()
         if self.bridge.stop_requested.is_set():

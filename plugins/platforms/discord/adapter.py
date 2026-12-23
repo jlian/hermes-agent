@@ -3483,6 +3483,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                     vc = voice_cls(client, target)
                     receiver = VoiceReceiver(vc, allowed_user_ids=self._allowed_user_ids)
                     if azure_gpt_live:
+                        vc.track_speech_activity = True
                         chained = FoundryInput(self, guild_id, receiver, owner, url=foundry_url,
                                                deployment=foundry_deployment)
                     else:
@@ -3892,7 +3893,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                     chained.enable_capture()
                 # Grok Voice streams continuously into server-side VAD, so it polls fast; the
                 # classic path only needs silence granularity.
-                await asyncio.sleep(0.05 if rt is not None else 0.2)
+                await asyncio.sleep(0.05 if rt is not None or receiver._azure_gpt_live else 0.2)
                 now = time.monotonic()
                 if now - last_keepalive >= self._KEEPALIVE_INTERVAL:
                     last_keepalive = now
@@ -3922,7 +3923,13 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                             await self.leave_voice_channel(guild_id)
                             if self._on_voice_disconnect and text_id:
                                 self._on_voice_disconnect(str(text_id))
+                            if callable(post_left := getattr(chained, "post_left", None)):
+                                await post_left(text_id)
                         return
+                    if receiver._azure_gpt_live:
+                        vc = self._voice_clients.get(guild_id)
+                        if callable(sync_indicator := getattr(vc, "sync_speaking_indicator", None)):
+                            await sync_indicator()
                     continue  # Explicit Nemotron mode never calls legacy STT, even on failure.
                 completed = receiver.check_silence()
                 # Each utterance keeps the binding it was collected under, not one set during an earlier STT.

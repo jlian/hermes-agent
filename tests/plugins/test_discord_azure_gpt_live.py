@@ -81,8 +81,8 @@ async def test_gpt_live_denied_caller_never_gets_capture(capture):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('close_codes', [(1011,), (1011, 1011), (1008,)],
-                         ids=['socket-drop', 'repeat-drop', 'policy-close'])
+@pytest.mark.parametrize('close_codes', [(1011,), (1000,), (1011, 1011), (1008,)],
+                         ids=['socket-drop', 'clean-socket-close', 'repeat-drop', 'policy-close'])
 async def test_provider_recovery_keeps_discord_call(capture, monkeypatch, tmp_path, close_codes):
     adapter, receiver, _, push, _, _ = capture
     monkeypatch.setattr('hermes_constants.get_hermes_home', lambda: tmp_path)
@@ -217,7 +217,8 @@ async def test_gpt_live_handoffs_reach_hermes_with_the_conversation_and_never_va
         requests.append((text, FoundryInput.recent_voice_context(bridge, user, call_generation, text)))
 
     session.send = send
-    bridge = SimpleNamespace(owner=42, guild_id=7, pending_turn=None, approval_card=None, clarify_card=None,
+    bridge = SimpleNamespace(owner=42, guild_id=7, pending_turn=None, pending_reply_frames=None,
+                             approval_card=None, clarify_card=None,
                              context_before=None, session=session, _turn_updates=deque(),
                              _capture_generation=lambda: 1, _speaker_allowed=lambda _user: True, current=lambda *_: True,
                              adapter=SimpleNamespace(_voice_input_callback=callback))
@@ -259,7 +260,10 @@ async def test_gpt_live_handoffs_reach_hermes_with_the_conversation_and_never_va
 
 
 @pytest.mark.asyncio
-async def test_running_hermes_turn_survives_provider_reset(capture, monkeypatch, tmp_path):
+@pytest.mark.parametrize('during_final', [False, True], ids=['working', 'sending-final'])
+async def test_running_hermes_turn_survives_provider_reset(capture, monkeypatch, tmp_path, during_final):
+    from plugins.platforms.discord.voice.azure_gpt_live.session import ProviderSession
+
     adapter, receiver, _, push, _, _ = capture
     monkeypatch.setattr('hermes_constants.get_hermes_home', lambda: tmp_path)
     monkeypatch.setattr('speech.voice.live_policy.voice_section', dict)
@@ -283,6 +287,21 @@ async def test_running_hermes_turn_survives_provider_reset(capture, monkeypatch,
     requests = []
     sessions = []
     resumed = []
+    initial_chunks = []
+    answer = 'Uptime is three days. ' * 35 if during_final else 'Up three days.'
+
+    original_send = ProviderSession.send
+    commentary_sends = 0
+
+    async def send(self, kind, **fields):
+        nonlocal commentary_sends
+        if during_final and not self.recovering and kind == 'session.commentary.append':
+            commentary_sends += 1
+            if commentary_sends == 2:
+                await self.ws.close(code=1011)
+        await original_send(self, kind, **fields)
+
+    monkeypatch.setattr(ProviderSession, 'send', send)
 
     async def consult(guild, user, text, *, call_generation, **kwargs):
         requests.append((user, call_generation, text))  # Hermes keeps working; no result yet.
@@ -294,7 +313,7 @@ async def test_running_hermes_turn_survives_provider_reset(capture, monkeypatch,
         await ws.send(json.dumps({'type': 'session.started'}))
         async for message in ws:
             event = json.loads(message)
-            if number == 0 and event['type'] == 'session.input_audio.append':
+            if number == 0 and not requests and event['type'] == 'session.input_audio.append':
                 if not base64.b64decode(event['audio']).strip(b'\x00') or len(sessions) > 1:
                     continue
                 await ws.send(json.dumps({'type': 'session.input_transcript.delta', 'start_ms': 100,
@@ -302,10 +321,14 @@ async def test_running_hermes_turn_survives_provider_reset(capture, monkeypatch,
                 await ws.send(json.dumps({'type': 'session.delegation.created', 'offset_ms': 300,
                                           'delegation': {'id': 'd-1', 'target': 'client'}}))
                 await async_wait_until(lambda: requests, timeout=3)
-                await ws.close(code=1011)
-                return
+                if not during_final:
+                    await ws.close(code=1011)
+                    return
             if event['type'] in {'session.thinking.append', 'session.commentary.append'}:
-                resumed.append((event['type'], event['delegation_id'], event['content']))
+                if number == 0:
+                    initial_chunks.append(event['content'])
+                else:
+                    resumed.append((event['type'], event['delegation_id'], event['content']))
             elif event['type'] == 'session.close':
                 await ws.send(json.dumps({'type': 'session.closed'}))
                 return
@@ -320,11 +343,19 @@ async def test_running_hermes_turn_survives_provider_reset(capture, monkeypatch,
                 await asyncio.sleep(.02)
                 if requests:
                     break
-            await async_wait_until(lambda: any('earlier request' in c for _, _, c in resumed), timeout=4)
+            if not during_final:
+                await async_wait_until(lambda: any('earlier request' in c for _, _, c in resumed), timeout=4)
+            else:
+                await async_wait_until(lambda: requests, timeout=3)
             (user, generation, text), = requests
-            assert bridge.complete_turn(user, generation, text, 'Up three days.', interrupted=False)
-            await async_wait_until(lambda: ('session.commentary.append', None, 'Up three days.') in resumed,
-                                   timeout=3)
+            assert bridge.complete_turn(user, generation, text, answer, interrupted=False)
+            await async_wait_until(lambda: any(kind == 'session.commentary.append' for kind, _, _ in resumed),
+                                   timeout=4)
+            assert during_final == bool(initial_chunks)
+            final_chunks = [(delegation, content) for kind, delegation, content in resumed
+                            if kind == 'session.commentary.append']
+            assert all(delegation is None for delegation, _ in final_chunks)
+            assert ''.join(initial_chunks + [content for _, content in final_chunks]) == answer
             assert len(sessions) == 2 and len(requests) == 1 and bridge.pending_turn is None
         finally:
             await bridge.close()
@@ -364,13 +395,48 @@ async def test_dead_foundry_listener_disconnects_its_call(capture):
     receiver._azure_gpt_live = True
     adapter._voice_live_calls = None
     adapter._on_voice_disconnect = None
-    adapter.leave_voice_channel = AsyncMock()
-    bridge = SimpleNamespace(ended=True, poll=AsyncMock(), close=AsyncMock())
+    caller = SimpleNamespace(id=42)
+    guild = SimpleNamespace(id=7, me=object(), get_member=lambda _: caller)
+    perms = SimpleNamespace(view_channel=True, read_message_history=True, send_messages=True)
+    channel = SimpleNamespace(id=8, guild=guild, permissions_for=lambda _: perms, send=AsyncMock())
+    adapter._client = SimpleNamespace(get_channel=lambda _: channel)
+    adapter.leave_voice_channel = AsyncMock(side_effect=lambda guild_id: adapter._voice_receivers.pop(guild_id))
+    bridge = azure_gpt_live.FoundryInput(adapter, 7, receiver, 42, url='', deployment='test')
+    bridge.task = asyncio.get_running_loop().create_future()
+    bridge.task.set_result(None)
     task = asyncio.create_task(adapter._voice_listen_loop(7, chained=bridge))
     adapter._voice_listen_tasks = {7: task}
     await asyncio.wait_for(task, 2)
     adapter.leave_voice_channel.assert_awaited_once_with(7)
+    assert channel.send.await_args.args == ('Left voice channel.',)
     assert 7 not in adapter._voice_listen_tasks
+
+
+@pytest.mark.asyncio
+async def test_discord_speaking_indicator_tracks_sent_audio(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from plugins.platforms.discord.voice import fenced_playout
+
+    ws = SimpleNamespace(speak=AsyncMock())
+    vc = object.__new__(fenced_playout.FencedVoiceClient)
+    vc._connection = SimpleNamespace(ws=ws)
+    vc.is_connected = lambda: True
+    vc.track_speech_activity = True
+    clock = [10.0]
+    monkeypatch.setattr(fenced_playout, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(discord.VoiceClient, 'send_audio_packet', lambda *args, **kwargs: None)
+    await vc.sync_speaking_indicator()
+    vc.send_audio_packet(b'\0\x20' * 1920)
+    await vc.sync_speaking_indicator()
+    vc.send_audio_packet(bytes(3840))
+    clock[0] += .05
+    await vc.sync_speaking_indicator()
+    clock[0] += .10
+    await vc.sync_speaking_indicator()
+    assert [call.args[0] for call in ws.speak.await_args_list] == [
+        discord.SpeakingState.none, discord.SpeakingState.voice, discord.SpeakingState.none,
+    ]
 
 
 def test_foundry_mic_pacer_recovers_from_small_delays_without_unbounded_catchup():
@@ -469,7 +535,7 @@ async def test_mic_pump_sends_caller_speech_through_event_loop_stalls(stall):
         nonlocal sent, next_stall
         sent += 1
         if loop.time() >= next_stall:
-            time.sleep(stall)  # A blocked event loop while the caller keeps talking.
+            time.sleep(stall)  # noqa: ASYNC251 -- deliberately block the loop while the caller keeps talking.
             next_stall = loop.time() + (.3 if stall < 1 else float('inf'))
 
     pump = MicPump(bridge, send, on_activity=lambda _now: None,
@@ -492,7 +558,7 @@ async def test_mic_backlog_past_the_bound_drops_oldest_audio_not_the_session():
 
     def poll():
         nonlocal polled
-        frames, polled = ([] if polled else [ChainedPCM(1, 7, 0, pcm, None) for pcm in backlog]), True
+        frames, polled = ([] if polled else [ChainedPCM(1, 7, 0, b''.join(backlog), None)]), True
         return 1, 1, frames
 
     receiver = SimpleNamespace(poll_chained_pcm=poll, chained_backlog_bytes=lambda _owner: 0,
@@ -603,7 +669,7 @@ async def test_transcript_post_uses_exact_channel_and_suppresses_notifications()
 
     await publish(7, 555, 42)
     assert [call.args[0] for call in channel.send.await_args_list] == [
-        '🎙️ John: *Hello @everyone.*', '*Unplayed words.*',
+        '🎙️ John: *Hello @everyone.*', '🤖 *Unplayed words.*',
     ]
     for call in channel.send.await_args_list:
         assert call.kwargs['silent'] and call.kwargs['suppress_embeds']
@@ -652,7 +718,7 @@ async def test_live_caption_edit_backoff_and_current_check():
     writer.append('output', 800, 1200, ' Here are more words than the threshold.')
     assert not writer.ready(2.79) and writer.ready(2.81)
     await writer.flush(2.81)
-    assert edit.await_args_list[-1].kwargs['content'] == '*Hello world. Here are more words than the threshold.*'
+    assert edit.await_args_list[-1].kwargs['content'] == '🤖 *Hello world. Here are more words than the threshold.*'
     assert channel.send.await_count == 1
     writer.append('output', 1200, 1500, ' Must not land.')
     current = False
@@ -693,16 +759,52 @@ async def test_live_captions_recover_after_ambiguous_post(recover):
     await writer.flush(5)
     if recover:
         stored[nonces[0]].edit.assert_awaited_once()
-        assert stored[nonces[0]].edit.call_args.kwargs['content'] == '*First caption continues.*'
+        assert stored[nonces[0]].edit.call_args.kwargs['content'] == '🤖 *First caption continues.*'
     else:
         await writer.flush(10)
         writer.append('output', 500, 600, ' More of the lost phrase.')
-    writer.append('output', 2000, 2300, 'Next phrase.')
+    writer.append('output', 3000, 3300, 'Next phrase.')
     for now in (20, 21):
         await writer.flush(now)
     assert all(nonces) and len(set(nonces)) == 2
     assert nonces[:-1] == [nonces[0]] * (2 if recover else 3)
     assert posted == ([1, 2] if recover else [2])
+
+
+@pytest.mark.asyncio
+async def test_caption_avatars_follow_speaker_groups():
+    from unittest.mock import AsyncMock
+
+    from plugins.platforms.discord.voice.foundry_captions import LiveCaptions
+
+    caller_icon, bot_icon = '<:caller:123456789012345678>', '<:bot:123456789012345679>'
+    owner = SimpleNamespace(id=42, display_name='John')
+    guild = SimpleNamespace(id=7, me=object(), get_member=lambda _: owner)
+    perms = SimpleNamespace(view_channel=True, read_message_history=True, send_messages=True)
+    sent = []
+
+    async def send(content, **kwargs):
+        message = SimpleNamespace(id=len(sent), content=content, edit=AsyncMock())
+        sent.append(message)
+        return message
+
+    channel = SimpleNamespace(id=555, guild=guild, permissions_for=lambda _: perms, send=send)
+    writer = LiveCaptions(SimpleNamespace(get_channel=lambda _: channel), 7, 555, 42,
+                          config=SimpleNamespace(edit_interval=.8, buffer_threshold=24),
+                          is_current=lambda: True, on_post=lambda _: None,
+                          caller_emoji=caller_icon, assistant_emoji=bot_icon)
+    events = [('input', 0, 400, 'First'), ('input', 1600, 2000, ' phrase.'),
+              ('input', 4000, 4400, 'Still me.'), ('input', 11400, 11800, 'Me again.'),
+              ('output', 12200, 12600, 'Your turn is over.')]
+    for now, event in enumerate(events):
+        writer.append(*event)
+        while writer.ready(float(now)):
+            await writer.flush(float(now))
+    sent[0].edit.assert_awaited_once()
+    assert sent[0].edit.call_args.kwargs['content'] == f'{caller_icon} *First phrase.*'
+    assert [message.content for message in sent] == [
+        f'{caller_icon} *First*', '*Still me.*', f'{caller_icon} *Me again.*', f'{bot_icon} *Your turn is over.*',
+    ]
 
 
 def test_voice_idle_pauses_for_work_and_reply_then_restarts():
@@ -1281,7 +1383,7 @@ async def test_foundry_discord_audio(capture, monkeypatch, live, tmp_path):
         # Both transcript streams post in-call, not at idle teardown.
         assert notices == [
             '🎙️ John: *blue bicycle*',
-            '*blue bicycle*',
+            '🤖 *blue bicycle*',
             '🎙️ John: *What did we decide earlier?*',
             'Voice will disconnect in about 1 second due to inactivity. Speak to stay connected.',
             'Voice disconnected due to inactivity.',

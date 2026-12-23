@@ -536,7 +536,8 @@ class TestVoiceChannelCommands:
         event.source.platform = Platform.DISCORD
         runner.adapters[event.source.platform] = adapter
         result = await runner._handle_voice_command(event)
-        assert "recent text from this chat go through Azure" in result
+        assert result.startswith("Joined voice channel **Private**.\n")
+        assert "audio and recent chat text to Azure" in result and result.count("/voice leave") == 1
         call = adapter.join_voice_channel.await_args
         assert call and call.kwargs["azure_gpt_live"] is True
         assert runner._voice_mode["discord:123"] == "voice_only"

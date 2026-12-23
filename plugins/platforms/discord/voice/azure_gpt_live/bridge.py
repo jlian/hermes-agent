@@ -13,6 +13,9 @@ import logging
 from collections import deque
 from typing import Callable
 
+from agent.i18n import t
+
+from ..foundry_captions import send_bound_voice_text
 from ..foundry_standby import StandbyWake
 from ..nemotron import ChainedInput
 from .config import private_owner
@@ -49,6 +52,8 @@ class FoundryInput(ChainedInput):
         self.caption_emoji = caption_emoji if caption_emoji is not None else (
             emojis.get(str(owner), emojis.get(owner)) if isinstance(emojis, dict) else None
         )
+        self.caption_emojis = emojis if isinstance(emojis, dict) else {}
+        self.end_notice_posted = False
         self.standby_enabled = isinstance(settings, dict) and settings.get('standby') is True
         receiver._azure_gpt_live = True
         receiver.MIN_SPEECH_DURATION = 0.02  # Send each packet; GPT-Live decides the speech boundary.
@@ -61,6 +66,7 @@ class FoundryInput(ChainedInput):
         self.session: ProviderSession | None = None
         self.received_audio = 0
         self.pending_turn: tuple[str, str, asyncio.Future[str]] | None = None
+        self.pending_reply_frames: deque[str] | None = None
         self._turn_updates = deque(maxlen=32)
         self.context_before = None
         self.clarify_card = None
@@ -183,14 +189,14 @@ class FoundryInput(ChainedInput):
         if client is None or not text_id:
             return None
         settings = (await asyncio.to_thread(load_gateway_config)).streaming
+        bot_id = getattr(getattr(client, 'user', None), 'id', None)
         return LiveCaptions(client, self.guild_id, text_id, self.owner, config=settings,
                             caller_emoji=self.caption_emoji,
+                            assistant_emoji=self.caption_emojis.get(str(bot_id), self.caption_emojis.get(bot_id)),
                             is_current=lambda: self.current() and not self.stop_requested.is_set(),
                             on_post=lambda msg: trace('transcript_posted', message_id=msg.id))
 
     async def post_notice(self, session, kind, content, *, still_relevant=lambda: True):
-        from ..foundry_captions import send_bound_voice_text
-
         client = getattr(self.adapter, '_client', None)
         text_id = getattr(self.adapter, '_voice_text_channels', {}).get(self.guild_id)
         try:
@@ -201,8 +207,22 @@ class FoundryInput(ChainedInput):
                 )
             if posted is not None:
                 session.trace(kind, message_id=posted.id)
+                return True
         except Exception:
             log.warning('Discord voice notice not confirmed', exc_info=True)
+        return False
+
+    async def post_left(self, text_id):
+        if self.end_notice_posted or not text_id:
+            return
+        try:
+            async with asyncio.timeout(2):
+                await send_bound_voice_text(
+                    self.adapter._client, self.guild_id, text_id, self.owner, t("gateway.voice.channel_left"),
+                    is_current=lambda: self.guild_id not in self.adapter._voice_receivers,
+                )
+        except Exception:
+            log.warning('Discord voice leave notice not confirmed', exc_info=True)
 
     # -- lifecycle ------------------------------------------------------
 
@@ -274,6 +294,7 @@ class FoundryInput(ChainedInput):
                     pass
         finally:
             self.pending_turn = None  # A turn resumed across sessions ends with the call.
+            self.pending_reply_frames = None
             if standby is not None:
                 await standby.finish()
             self.receiver.update_capture_grants(frozenset())
@@ -306,7 +327,7 @@ class FoundryInput(ChainedInput):
             if outcome is not None and not recover and self.current() and not self.stop_requested.is_set():
                 notice = _NOTICES.get(outcome)
                 if notice is not None:
-                    await self.post_notice(session, *notice)
+                    self.end_notice_posted = await self.post_notice(session, *notice)
             await self._save_trace(session)
             log.info('Discord Azure GPT-Live finished: outcome=%s clean=%s PCM=%d transcript_fragments=%d/%d',
                      outcome, session.clean, self.received_audio, len(session.ledger.input),

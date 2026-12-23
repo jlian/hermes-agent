@@ -572,12 +572,16 @@ class VoiceReceiver:
                 return
             note_packet_speaker(self, ssrc, user_id)
             buf = self._buffers[ssrc]
-            room = self.MAX_UTTERANCE_BYTES - len(buf)
-            if self.chained_input and (len(pcm) > room or len(pcm) % 4):
-                self._stream_inexact.add(ssrc)
-            if room > 0:
+            if self.chained_input and self._azure_gpt_live:
+                buf.extend(pcm)
+                if excess := max(0, len(buf) - self.MAX_UTTERANCE_BYTES):
+                    del buf[:excess]
+                    self._stream_offsets[ssrc] = self._stream_offsets.get(ssrc, 0) + excess
+            else:
+                room = self.MAX_UTTERANCE_BYTES - len(buf)
+                if self.chained_input and (len(pcm) > room or len(pcm) % 4):
+                    self._stream_inexact.add(ssrc)
                 buf.extend(pcm[:room])
-            # Keep tracking speech until silence even after discarding the excess.
             self._last_packet_time[ssrc] = time.monotonic()
 
     def _dave_fallback_payload(self, ssrc: int, payload: bytes, error: Exception) -> bytes | None:
@@ -626,7 +630,8 @@ class VoiceReceiver:
             self._sync_capture_epoch()
             if self._paused or user_id not in self._capture_grants:
                 return 0
-            return sum(len(buf) - self._stream_offsets.get(ssrc, 0) for ssrc, buf in self._buffers.items()
+            return sum(len(buf) if self._azure_gpt_live else len(buf) - self._stream_offsets.get(ssrc, 0)
+                       for ssrc, buf in self._buffers.items()
                        if self._capture_speaker.get(ssrc) == self._ssrc_to_user.get(ssrc) == user_id)
 
     def _poll_pcm_locked(self, chained: bool) -> list[ChainedPCM]:
@@ -636,7 +641,8 @@ class VoiceReceiver:
         for ssrc, buf in list(self._buffers.items()):
             idle = now - self._last_packet_time.get(ssrc, now)
             long_enough = len(buf) >= self.MIN_SPEECH_DURATION * bytes_per_second
-            ended = long_enough and idle >= self.SILENCE_THRESHOLD
+            live = chained and self._azure_gpt_live
+            ended = (live or long_enough) and idle >= self.SILENCE_THRESHOLD
             captured = self._capture_speaker.get(ssrc, 0)
             mapped = self._ssrc_to_user.get(ssrc)
             if not chained and ended and (user_id := mapped or captured):
@@ -644,10 +650,12 @@ class VoiceReceiver:
             if (chained and long_enough and captured and mapped == captured
                     and not self._paused and ssrc not in self._stream_paused):
                 offset = self._stream_offsets.get(ssrc, 0)
-                exact = ssrc not in self._stream_inexact and len(buf) - offset <= 2 * bytes_per_second
-                out.append(ChainedPCM(ssrc, captured, offset, bytes(buf[offset:]),
-                                      bytes(buf) if ended else None, exact))
-                self._stream_offsets[ssrc] = len(buf)
+                pcm = bytes(buf if live else buf[offset:])
+                exact = ssrc not in self._stream_inexact and len(pcm) <= 2 * bytes_per_second
+                out.append(ChainedPCM(ssrc, captured, offset, pcm, bytes(buf) if ended and not live else None, exact))
+                self._stream_offsets[ssrc] = offset + len(pcm)
+                if live:
+                    buf.clear()  # The provider streams deltas; only batch STT needs the full clip.
             if ended or idle >= self.SILENCE_THRESHOLD * 2:
                 self._buffers.pop(ssrc, None)
                 self._last_packet_time.pop(ssrc, None)

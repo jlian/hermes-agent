@@ -115,10 +115,13 @@ async def test_gateway_join_replays_voice(monkeypatch, tmp_path, scenario):
                                       get_guild=lambda gid: guild if gid == 7 else None)
 
     def init_voice(vc, _, target):
+        async def speak(state):
+            assert state in (discord.SpeakingState.voice, discord.SpeakingState.none)
+
         vc.channel = target
         vc.sequence = vc.timestamp = vc._incr_nonce = 0
         vc.encoder = discord.opus.Encoder()
-        vc._connection = SimpleNamespace(ws=SimpleNamespace(_hook=None), hook=None, socket=object(),
+        vc._connection = SimpleNamespace(ws=SimpleNamespace(_hook=None, speak=speak), hook=None, socket=object(),
             ssrc=99, secret_key=key, dave_session=None, mode='aead_xchacha20_poly1305_rtpsize',
             add_socket_listener=listeners.append, remove_socket_listener=listeners.remove, send_packet=sent.append)
         vc.is_connected = lambda: connected.ongoing
@@ -260,7 +263,7 @@ async def test_gateway_join_replays_voice(monkeypatch, tmp_path, scenario):
                     # The provider transcribes the words it generated, not the full Hermes text.
                     await words(ws, 'output', 3200, 'Fixture looks fine.')
                     await wait_for(lambda: len(posted) >= 2)
-                    assert posted == ['🎙️ Replay Caller: *Check the fixture.*', '*Fixture looks fine.*']
+                    assert posted == ['🎙️ Replay Caller: *Check the fixture.*', '🤖 *Fixture looks fine.*']
                     return
                 await _replay_native_card(monkeypatch, scenario, runner, adapter, bridge, cards,
                                           commentary, mic, utterance, speak_input, wait_for)
@@ -277,7 +280,7 @@ async def test_gateway_join_replays_voice(monkeypatch, tmp_path, scenario):
             await audio(ws, bytes(48_000 * 11 // 5))
             await words(ws, 'output', 1000, 'Hello world')
             try:
-                await wait_for(lambda: '*Hello world*' in posted)
+                await wait_for(lambda: '🤖 *Hello world*' in posted)
             except TimeoutError:
                 if playback.done():
                     await playback
@@ -285,11 +288,11 @@ async def test_gateway_join_replays_voice(monkeypatch, tmp_path, scenario):
             finally:
                 mixer_ready_to_read.set()
             await audio(ws, say + bytes(19200))  # Close the final partial Discord frame, as Azure's silence does.
-            assert posted == ['🎙️ Replay Caller: *Say the*', '*Hello world*']
+            assert posted == ['🎙️ Replay Caller: *Say the*', '🤖 *Hello world*']
             await words(ws, 'input', 1349, ' marker.')  # 899 ms after caller's previous end.
             await words(ws, 'output', 1200, '.')  # Overlaps the first output fragment.
             await wait_for(lambda: sorted(edited) == [0, 1])
-            assert posted == ['🎙️ Replay Caller: *Say the marker.*', '*Hello world.*']
+            assert posted == ['🎙️ Replay Caller: *Say the marker.*', '🤖 *Hello world.*']
 
             await asyncio.wait_for(listening.wait(), 4)
             listening.clear()
@@ -298,7 +301,7 @@ async def test_gateway_join_replays_voice(monkeypatch, tmp_path, scenario):
             old = vc.replay_mixer._exclusive_fence
             await speak_input()
             assert old.current(), 'untranscribed mic energy cut Discord speech'
-            await words(ws, 'input', 2649, 'Stop talking.')  # Exactly 900 ms after the caller's prior end.
+            await words(ws, 'input', 3749, 'Stop talking.')  # Exactly 2 s after the caller's prior end.
             await wait_for(lambda: any('Stop talking.' in item for item in posted))
             assert old.current(), 'a provider transcript must not revoke the Discord packet fence'
 

@@ -136,12 +136,12 @@ class MicPump:
             if self._wake is not None and self._pending and self._capture != incoming:
                 self._pending.clear()  # Wake pre-roll continues only in its own stream.
             pcm = to_foundry(frame.pcm)
-            if (excess := len(self._pending) + len(pcm) - MAX_PENDING_BYTES) > 0:
-                del self._pending[:excess]
-                self.dropped_bytes += excess
             if self.activity.observe(pcm, now):
                 self._on_activity(now)
             self._pending.extend(pcm)
+            if (excess := len(self._pending) - MAX_PENDING_BYTES) > 0:
+                del self._pending[:excess]
+                self.dropped_bytes += excess
             self._capture = incoming
         if self._pending and (self._capture is None or not bridge._speaker_allowed(bridge.owner)
                               or (self._wake is not None and bridge._caller_muted() is not False)
