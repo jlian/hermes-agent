@@ -2529,6 +2529,27 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             return {}
         return {"silent": True}
 
+    STREAM_FINAL_NOTIFIES = True
+
+    def prefers_fresh_final_streaming(self, content: str, metadata: Optional[dict[str, Any]] = None,
+                                      *, chat_id: Optional[str] = None) -> bool:
+        # An edit of a silent Discord preview cannot generate the final push.
+        if self._notifications_mode != 'important' or not content.strip() or (metadata or {}).get('notify'):
+            return False
+        target = str(_prompt_target_id(chat_id or '', metadata))
+        if not self._client or not target.isdecimal():
+            return False
+        channel = self._client.get_channel(int(target))
+        return channel is not None and not self._is_forum_parent(channel)
+
+    async def discard_stream_preview(self, chat_id: str, message_id: str, *, metadata=None) -> bool:
+        """Remove only an acknowledged outgoing preview ID supplied by the stream consumer."""
+        if not str(message_id).isdecimal():
+            return False
+        channel = await self._resolve_channel(_prompt_target_id(chat_id, metadata))
+        await channel.get_partial_message(int(message_id)).delete()
+        return True
+
     async def send(
         self,
         chat_id: str,

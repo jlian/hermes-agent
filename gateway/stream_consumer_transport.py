@@ -107,6 +107,10 @@ class StreamTransportMixin:
                                retry_on_false: bool = False, skip_sentinel: bool = True) -> None:
         """Best-effort delete of stale previews; never the message just sent (``skip``)."""
         delete_fn = getattr(self.adapter, "delete_message", None)
+        discard = getattr(type(self.adapter), 'discard_stream_preview', None)
+        if callable(discard):
+            async def delete_fn(chat_id, message_id):
+                return await discard(self.adapter, chat_id, message_id, metadata=self.metadata)
         if delete_fn is None:
             return
         for stale_id in stale_ids:
@@ -306,10 +310,10 @@ class StreamTransportMixin:
         # after a split, deleting sealed heads would erase delivered text.
         if self._turn_split_delivery:
             return False
-        stale_ids = self._stale_preview_ids()
+        stale_ids = self._stale_preview_ids(segment_only=bool(getattr(type(self.adapter), 'STREAM_FINAL_NOTIFIES', False)))
         try:
             result = await self.adapter.send(
-                chat_id=self.chat_id, content=text, metadata=self._metadata_for_send(final=True))
+                chat_id=self.chat_id, content=text, metadata=self._metadata_for_send(final=is_turn_final))
         except Exception as e:
             logger.debug("Fresh-final send failed, falling back to edit: %s", e)
             if not await self._uncertain_send_fully_shown(e):
@@ -326,15 +330,17 @@ class StreamTransportMixin:
             stale_ids, result = (), None
         new_message_id = getattr(result, "message_id", None)
         self._ceiling_observe(result)
-        if stale_ids:  # best-effort preview cleanup; never delete the message just sent
-            await self._delete_previews(stale_ids, skip=new_message_id, label="Fresh-final")
-            self._preview_message_ids = set()
+        # Record delivery before cleanup can be cancelled. Discord may already
+        # have deleted the preview even if we never receive the delete response.
         self._adopt_message_id(new_message_id)
         self._already_sent = True
         self._last_sent_text = text
         if is_turn_final:
             self._final_response_sent = True
             self._record_turn_final_payload(text)
+        if stale_ids:  # best-effort preview cleanup; never delete the message just sent
+            await self._delete_previews(stale_ids, skip=new_message_id, label="Fresh-final")
+            self._preview_message_ids = set()
         return True
 
     def _adopt_message_id(self, message_id) -> None:
@@ -400,7 +406,8 @@ class StreamTransportMixin:
                     # A failed send disabled edits: a preview sent now could never be updated and
                     # would stay on screen truncated next to the final reply. Send only the final.
                     return False
-                return await self._first_send(text, finalize=finalize, raw_text=pre_fence_text)
+                return await self._first_send(text, finalize=finalize, raw_text=pre_fence_text,
+                                              is_turn_final=is_turn_final)
             if not self._edit_supported:
                 return False  # edits unsupported; fallback path sends the final
             return await self._edit_existing(text, finalize=finalize, is_turn_final=is_turn_final)
@@ -492,6 +499,7 @@ class StreamTransportMixin:
         return True if await self._send_draft_frame(frame_text) else None
 
     async def _first_send(self, text: str, *, finalize: bool, raw_text: Optional[str] = None,
+                          is_turn_final: bool = True,
                           ) -> bool:
         """First send, threaded to the user's message (correct topic/thread). ``raw_text`` is
         ``text`` before display-only fence closing."""
@@ -507,7 +515,7 @@ class StreamTransportMixin:
         try:
             result = await self.adapter.send(
                 chat_id=self.chat_id, content=text, reply_to=self._initial_reply_to_id,
-                metadata=self._metadata_for_send(final=finalize, expect_edits=not finalize))
+                metadata=self._metadata_for_send(final=finalize and is_turn_final, expect_edits=not finalize))
         except Exception as exc:
             logger.error("Stream first send error: %s", exc, exc_info=True)
             if await self._uncertain_send_fully_shown(exc):
@@ -536,7 +544,9 @@ class StreamTransportMixin:
         """Edit the live preview (or replace it via fresh-final when finalizing)."""
         # REQUIRES_EDIT_FINALIZE adapters need the finalize=True edit even when
         # unchanged; everyone else short-circuits.
-        if text == self._last_sent_text and not (finalize and self._adapter_requires_finalize):
+        same = text == self._last_sent_text
+        if (same and not (finalize and self._adapter_requires_finalize)
+                and not (finalize and is_turn_final and getattr(type(self.adapter), 'STREAM_FINAL_NOTIFIES', False))):
             return True
         # Fresh-final: replace a long-lived preview with a fresh message, or whenever
         # the adapter prefers it (Telegram's send path renders richer markdown).  An
@@ -547,9 +557,13 @@ class StreamTransportMixin:
             hasattr(type(self.adapter), "prefers_fresh_final_streaming")
             or "prefers_fresh_final_streaming" in getattr(self.adapter, "__dict__", {}))
         prefers_fresh = self._adapter_prefers_fresh_final(text)  # probed every edit (hook contract)
+        if getattr(type(self.adapter), 'STREAM_FINAL_NOTIFIES', False) and not is_turn_final:
+            prefers_fresh = False  # A tool preamble/cancellation should never ring.
         if finalize and (
             prefers_fresh or (not has_prefers_hook and self._should_send_fresh_final())
         ) and await self._try_fresh_final(text, is_turn_final=is_turn_final):
+            return True
+        if same and not (finalize and self._adapter_requires_finalize):
             return True
         result = await self._edit_message(message_id=self._message_id, content=text,
                                           finalize=finalize)
