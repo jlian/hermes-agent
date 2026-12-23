@@ -208,6 +208,7 @@ class ProviderSession:
                            on_quiet_gap=self.quiet_gap.set, on_fresh_input=self._fresh_input,
                            running=self.running, wake=self.standby if self.woke else None)
         tasks = {asyncio.create_task(self.mic.run()): 'mic', asyncio.create_task(self._control()): 'control'}
+        self.handoffs.resume_turn()
         captions = (asyncio.create_task(self._pump_captions(self.captions))
                     if self.captions is not None else None)
         try:

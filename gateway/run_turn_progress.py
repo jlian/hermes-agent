@@ -219,6 +219,7 @@ class GatewayTurnProgressMixin:
             self._progress_subagent_notice(preview, kwargs)
             return
         self._progress_live_status(event_type, tool_name, args)
+        self._progress_foundry_tool(event_type, tool_name, args)
         # "log" mode: append tool.started lines to the log queue, silent in chat. Handled before
         # the progress_queue guard because log mode runs without a chat progress queue.
         if ctx.log_queue is not None and event_type == "tool.started" and tool_name and tool_name != "_thinking":
@@ -303,6 +304,25 @@ class GatewayTurnProgressMixin:
                 adapter.set_status_text(ctx.source.chat_id, None)
         except Exception as err:
             logger.debug("live status update failed: %s", err)
+
+    def _progress_foundry_tool(self, event_type: str, tool_name, args) -> None:
+        """A GPT-Live call hears each tool start as quiet context, so long tasks are not silent."""
+        ctx = self._ctx
+        relay = getattr(ctx, "foundry_update", None)
+        if relay is None or event_type != "tool.started" or not tool_name or tool_name in {"_thinking", "clarify"}:
+            return
+        loop = ctx._loop_for_step
+        if loop is None or loop.is_closed() or not ctx._run_still_current() or self._agent_interrupted():
+            return
+        from agent.display import build_tool_label
+        note = f"Hermes started a step: {build_tool_label(tool_name, args or {}, max_len=120) or tool_name}"
+
+        def enqueue():
+            if ctx._run_still_current() and not self._agent_interrupted():
+                relay("thinking", note)
+
+        with suppress(RuntimeError):
+            loop.call_soon_threadsafe(enqueue)
 
     def _progress_onboarding_hint(self, kwargs: dict) -> None:
         """First-touch onboarding: the first time a tool exceeds _LONG_TOOL_THRESHOLD_S while

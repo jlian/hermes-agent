@@ -422,3 +422,23 @@ async def test_abandoned_early_audio_never_leaves_mixer(setup, edge):
         assert event._spoken_turn_handled is (edge != "stream-error")
     finally:
         await speech.close()
+
+
+@pytest.mark.asyncio
+async def test_foundry_call_hears_each_tool_start_as_quiet_context():
+    from gateway.config import Platform
+    from gateway.session import SessionSource
+
+    updates = []
+    ctx = TurnContext(source=SessionSource(platform=Platform.DISCORD, chat_id='1', user_id='42'),
+                      user_config={}, resolve_display_setting=lambda *_: False)
+    ctx.foundry_update = lambda kind, text: updates.append((kind, text))
+    ctx._loop_for_step = asyncio.get_running_loop()
+    turn = TurnRunner(SimpleNamespace(), ctx)
+    for event in (('tool.started', 'terminal', 'uptime', {'command': 'uptime'}),
+                  ('_thinking', '_thinking', 'scratch', None),
+                  ('tool.completed', 'terminal', None, None)):
+        await asyncio.to_thread(turn.progress_callback, *event)
+    await async_wait_until(lambda: updates)
+    (kind, note), = updates
+    assert kind == 'thinking' and 'uptime' in note

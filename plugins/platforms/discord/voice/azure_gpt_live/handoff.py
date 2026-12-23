@@ -20,6 +20,8 @@ log = logging.getLogger(__name__)
 UNBOUND = ('No new caller words reached the backend for this handoff; nothing was started. If the caller '
            'already asked for this, that request is being handled. Otherwise ask them to say the '
            'request in their own words.')
+RESUMED = ('The connection to you was reset, but Hermes is still working on the caller\'s earlier request '
+           '("{request}"). Its progress and result will arrive here. Do not ask the caller to repeat that request.')
 SLASH_IN_VOICE = 'Slash commands are only available in text.'
 CARD_FRESH_SPEECH_SECONDS = 4.0
 
@@ -30,7 +32,8 @@ class Handoffs:
         self.session = session
         self.workers: set[asyncio.Task] = set()
         self.reply_stream = ReplySpeechStream()
-        self.active_delegation: str | None = None  # Delegation that owns the running Hermes turn.
+        self.active_turn = None  # The Hermes turn this session speaks for.
+        self.active_delegation: str | None = None  # Its delegation; None for a resumed turn.
         self._followup_running = False
         self._card_speech_through = float('-inf')
         self._update_lock = asyncio.Lock()  # Orders Hermes updates; never blocks mic or reader.
@@ -163,25 +166,64 @@ class Handoffs:
         result = session.loop.create_future()
         owned = bridge.pending_turn = (generation, bound.text, result)
         bridge.context_before = bound.first_start_ms
-        self.active_delegation = bound.delegation_id
-        reply = None
+        self.active_turn, self.active_delegation = owned, bound.delegation_id
         try:
             await callback(bridge.guild_id, bridge.owner, bound.text, consult=True,
                            call_generation=generation, capture_is_current=bridge.current)
-            reply = await result  # Bounded by the call's work limit, not a second timer.
+        except BaseException:
+            self._release(owned)
+            raise
+        await self._finish_turn(owned, bound.delegation_id)
+
+    def resume_turn(self) -> None:
+        """Finish a Hermes turn that outlived the provider session that started it."""
+        pending = self.bridge.pending_turn
+        if pending is None:
+            return
+        worker = asyncio.create_task(self._resume(pending))
+        self.workers.add(worker)
+        worker.add_done_callback(self._done)
+
+    async def _resume(self, pending) -> None:
+        session = self.session
+        self.active_turn, self.active_delegation = pending, None
+        note = RESUMED.format(request=pending[1][:200])
+        await session.send('session.thinking.append', event_id=session.next_event_id('resumed'),
+                           delegation_id=None, content=note)
+        session.trace('thinking_sent', delegation_id=None, content=note)
+        # The reseeded provider stays quiet until fresh input; this result is ours to say.
+        session.allow_retry_speech = True
+        await self._finish_turn(pending, None)
+
+    async def _finish_turn(self, owned, delegation_id: str | None) -> None:
+        bridge, session = self.bridge, self.session
+        reply = None
+        keep = False
+        try:
+            # Shielded: cancelling this session's worker must not cancel the turn's result.
+            reply = await asyncio.shield(owned[2])  # Bounded by the call's work limit, not a second timer.
             if bridge.pending_turn is not owned:
                 return
             await self.flush_updates()
             if bridge.pending_turn is not owned:
                 return
-            session.trace('hermes_reply_ready', delegation_id=bound.delegation_id)
+            session.trace('hermes_reply_ready', delegation_id=delegation_id)
             reply = self.reply_stream.remaining(reply)
+        except asyncio.CancelledError:
+            # A provider reset does not stop Hermes: the next session resumes this turn.
+            keep = session.closing and bridge.pending_turn is owned
+            raise
         finally:
-            if bridge.pending_turn is owned:
-                self.active_delegation = None
-                bridge.pending_turn = None
+            if not keep:
+                self._release(owned)
         if reply:
-            await self.speak(bound.delegation_id, reply)
+            await self.speak(delegation_id, reply)
+
+    def _release(self, owned) -> None:
+        if self.active_turn is owned:
+            self.active_turn = self.active_delegation = None
+        if self.bridge.pending_turn is owned:
+            self.bridge.pending_turn = None
 
     async def flush_updates(self) -> None:
         async with self._update_lock:
@@ -192,7 +234,7 @@ class Handoffs:
         while bridge._turn_updates and session.running():
             owner, kind, content = bridge._turn_updates.popleft()
             wire = self.active_delegation
-            if (owner is not bridge.pending_turn or wire is None
+            if (owner is not bridge.pending_turn or owner is not self.active_turn
                     or owner[0] != bridge._capture_generation() or not bridge._speaker_allowed(bridge.owner)):
                 continue
             if kind == 'commentary':

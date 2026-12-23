@@ -82,7 +82,7 @@ async def test_gpt_live_denied_caller_never_gets_capture(capture):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(('burst_frames', 'slow_control', 'close_codes'), [
-    (54, False, ()), (110, False, ()), (54, True, ()), (0, False, (1011,)),
+    (505, False, ()), (1010, False, ()), (505, True, ()), (0, False, (1011,)),
     (0, False, (1011, 1011)), (0, False, (1008,)),
 ], ids=['bridge-queue', 'receiver-queue', 'stalled-control', 'socket-drop', 'repeat-drop', 'policy-close'])
 async def test_provider_recovery_keeps_discord_call(
@@ -235,6 +235,78 @@ async def test_provider_recovery_keeps_discord_call(
 
 
 @pytest.mark.asyncio
+async def test_running_hermes_turn_survives_provider_reset(capture, monkeypatch, tmp_path):
+    adapter, receiver, _, push, _, _ = capture
+    monkeypatch.setattr('hermes_constants.get_hermes_home', lambda: tmp_path)
+    monkeypatch.setattr('speech.voice.live_policy.voice_section', dict)
+    adapter._voice_reply_mutes = {}
+    vc = adapter._voice_clients[7]
+    caller = SimpleNamespace(id=42, bot=False)
+    vc.channel.members = [caller]
+    vc.channel.voice_states = {42: object()}
+    adapter._is_allowed_user = lambda *a, **kw: True
+    adapter._voice_input_authorizer = lambda *a: True
+    guild = SimpleNamespace(id=7, me=object(), get_member=lambda _: caller)
+
+    async def notice(text, **kwargs):
+        return SimpleNamespace(id=1)
+
+    channel = SimpleNamespace(id=8, guild=guild, send=notice, permissions_for=lambda _: SimpleNamespace(
+        view_channel=True, read_message_history=True, send_messages=True))
+    adapter._client = SimpleNamespace(get_channel=lambda _: channel, get_guild=lambda _: guild)
+    bridge = azure_gpt_live.FoundryInput(adapter, 7, receiver, 42, url='', deployment='test')
+    bridge.enable_capture()
+    requests = []
+    sessions = []
+    resumed = []
+
+    async def consult(guild, user, text, *, call_generation, **kwargs):
+        requests.append((user, call_generation, text))  # Hermes keeps working; no result yet.
+
+    async def peer(ws):
+        assert json.loads(await ws.recv())['type'] == 'session.start'
+        number = len(sessions)
+        sessions.append(ws)
+        await ws.send(json.dumps({'type': 'session.started'}))
+        async for message in ws:
+            event = json.loads(message)
+            if number == 0 and event['type'] == 'session.input_audio.append':
+                if not base64.b64decode(event['audio']).strip(b'\x00') or len(sessions) > 1:
+                    continue
+                await ws.send(json.dumps({'type': 'session.input_transcript.delta', 'start_ms': 100,
+                                          'end_ms': 250, 'delta': 'Check the uptime'}))
+                await ws.send(json.dumps({'type': 'session.delegation.created', 'offset_ms': 300,
+                                          'delegation': {'id': 'd-1', 'target': 'client'}}))
+                await async_wait_until(lambda: requests, timeout=3)
+                await ws.close(code=1011)
+                return
+            if event['type'] in {'session.thinking.append', 'session.commentary.append'}:
+                resumed.append((event['type'], event['delegation_id'], event['content']))
+            elif event['type'] == 'session.close':
+                await ws.send(json.dumps({'type': 'session.closed'}))
+                return
+
+    adapter._voice_input_callback = consult
+    async with serve(peer, '127.0.0.1', 0) as server:
+        bridge.url = f'ws://127.0.0.1:{next(iter(server.sockets)).getsockname()[1]}'
+        try:
+            await bridge.begin(VoiceMixer(), 'test-key')
+            for _ in range(20):
+                push([b'\x00\x20' * 1920])
+                await asyncio.sleep(.02)
+                if requests:
+                    break
+            await async_wait_until(lambda: any('earlier request' in c for _, _, c in resumed), timeout=4)
+            (user, generation, text), = requests
+            assert bridge.complete_turn(user, generation, text, 'Up three days.', interrupted=False)
+            await async_wait_until(lambda: ('session.commentary.append', None, 'Up three days.') in resumed,
+                                   timeout=3)
+            assert len(sessions) == 2 and len(requests) == 1 and bridge.pending_turn is None
+        finally:
+            await bridge.close()
+
+
+@pytest.mark.asyncio
 async def test_dead_foundry_listener_disconnects_its_call(capture):
     from unittest.mock import AsyncMock
 
@@ -318,7 +390,9 @@ def test_playout_drops_provider_silence_behind_a_backlog_but_never_speech():
 
 
 @pytest.mark.asyncio
-async def test_mic_pump_sends_caller_speech_through_event_loop_stalls():
+@pytest.mark.parametrize('stall', [.3, 1.5], ids=['repeated', 'reply-handoff'])
+async def test_mic_pump_sends_caller_speech_through_event_loop_stalls(stall):
+    # 1.5 s matches a live stall as a Hermes result landed; it used to end the provider session.
     from plugins.platforms.discord.voice.azure_gpt_live.mic import MicPump
     from plugins.platforms.discord.voice.receiver import ChainedPCM
 
@@ -345,8 +419,8 @@ async def test_mic_pump_sends_caller_speech_through_event_loop_stalls():
         nonlocal sent, next_stall
         sent += 1
         if loop.time() >= next_stall:
-            time.sleep(.3)  # A blocked event loop while the caller keeps talking.
-            next_stall = loop.time() + .3
+            time.sleep(stall)  # A blocked event loop while the caller keeps talking.
+            next_stall = loop.time() + (.3 if stall < 1 else float('inf'))
 
     pump = MicPump(bridge, send, recovering=False, on_activity=lambda _now: None, on_quiet_gap=lambda: None,
                    on_fresh_input=lambda: None, running=lambda: loop.time() - started < 3.0)

@@ -17,7 +17,10 @@ from plugins.platforms.discord.voice_mixer import _require_numpy
 
 from .wire import FRAME_BYTES, audio_append
 
-MAX_PENDING_BYTES = 48_000  # 1 s of 24 kHz PCM16 mono, including the receiver's unread backlog.
+# 10 s of 24 kHz PCM16 mono, including the receiver's unread backlog. The
+# receiver keeps an utterance intact through an event-loop stall and the pump
+# sends it back to back, so a second or two behind is a catch-up, not damage.
+MAX_PENDING_BYTES = 480_000
 QUIET_GAP_SECONDS = 0.35
 VOICED_STD = 400
 ACTIVITY_RUN_MS = 60
@@ -129,9 +132,12 @@ class MicPump:
                 elif self._blank_until_onset:
                     payload = b''  # Quiet noise must not look like a fresh utterance.
             await self.send(audio_append(payload.ljust(FRAME_BYTES, b'\x00')))
-            # Captured speech keeps its sample clock after an event-loop stall, so
-            # it is sent back to back instead of piling up until it overruns.
-            tick = tick + .02 if self._pending else next_mic_tick(tick, loop.time())
+            # Speech captured during an event-loop stall is sent back to back until
+            # caught up; pacing it in real time would delay the caller for the rest of the call.
+            if len(self._pending) > FRAME_BYTES:
+                tick = loop.time()
+            else:
+                tick = tick + .02 if self._pending else next_mic_tick(tick, loop.time())
             await asyncio.sleep(max(0, tick - loop.time()))
 
     def _collect(self, now: float) -> None:

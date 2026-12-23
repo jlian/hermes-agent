@@ -271,6 +271,7 @@ class FoundryInput(ChainedInput):
                 except TimeoutError:
                     pass
         finally:
+            self.pending_turn = None  # A turn resumed across sessions ends with the call.
             if standby is not None:
                 await standby.finish()
             self.receiver.update_capture_grants(frozenset())
@@ -283,7 +284,8 @@ class FoundryInput(ChainedInput):
         # Provider offsets and IDs restart with the socket. Never match new events
         # against card challenges or updates from the previous one.
         self.context_before = self.approval_card = self.clarify_card = None
-        self._turn_updates.clear()
+        if self.pending_turn is None:
+            self._turn_updates.clear()
         outcome = None
         try:
             outcome = await session.run()
