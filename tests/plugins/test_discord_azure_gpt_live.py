@@ -786,6 +786,7 @@ async def test_foundry_discord_audio(capture, monkeypatch, live, tmp_path):
     if not discord.opus.is_loaded():
         discord.opus.load_opus('libopus.so.0')
     writer = object.__new__(writer_type)
+    writer.encoder = discord.opus.Encoder()
     writer.sequence = writer.timestamp = writer._incr_nonce = 0
     writer._connection = SimpleNamespace(ssrc=123, secret_key=bytes(32), dave_session=None,
         mode='aead_xchacha20_poly1305_rtpsize', send_packet=sent.append)
@@ -952,9 +953,12 @@ async def test_foundry_discord_audio(capture, monkeypatch, live, tmp_path):
             nonlocal audible_frames, latest
             while True:
                 data = mixer.read()
-                if isinstance(data, frame_type) and data.strip(b'\0'):
+                if data.strip(b'\0'):
+                    # Mirror discord.py's player: GPT-Live speech arrives as plain PCM
+                    # and is encoded and sent without a gateway loop hop.
+                    assert not isinstance(data, frame_type)
                     latest = data
-                    await writer._send_fenced(data, time.monotonic() + 0.25)
+                    writer.send_audio_packet(data)
                     audible_frames += 1
                 await asyncio.sleep(0.020)
 
@@ -1000,19 +1004,19 @@ async def test_foundry_discord_audio(capture, monkeypatch, live, tmp_path):
             if barge:
                 await asyncio.wait_for(handoff_started.wait(), 2)
                 assert latest is not None
-                before_noise = latest
+                before_noise = mixer._exclusive_fence
                 noise = b'\x00\x14' * 960 + b'\x00\xec' * 960
                 push([noise] * 4)
                 # Authorized mic energy alone is not an interruption. Wait until
                 # GPT-Live has received the noisy burst and sent no caller words.
                 await async_wait_until(lambda: wire.count(b'\x00\x14') >= 800, timeout=2)
-                assert before_noise.fence.current(), 'untranscribed mic noise paused Discord speech'
-                already_pulled = latest
+                assert before_noise.current(), 'untranscribed mic noise paused Discord speech'
+                already_pulled = mixer._exclusive_fence
                 for _ in range(8):
                     push([b'\x00\x18' * 960 + b'\x00\xe8' * 960])
                     await asyncio.sleep(.02)
                 await asyncio.wait_for(stop_seen.wait(), 2)
-                assert already_pulled.fence.current(), 'the bridge re-interpreted native GPT-Live turn-taking'
+                assert already_pulled.current(), 'the bridge re-interpreted native GPT-Live turn-taking'
                 assert bridge.pending_turn and not bridge.pending_turn[2].done()
                 finish_barged_turn.set()
             await asyncio.sleep(0.6)  # Let the short reply finish draining before revocation.
@@ -1044,10 +1048,11 @@ async def test_foundry_discord_audio(capture, monkeypatch, live, tmp_path):
                 push([bytes(3840)] * 4)
                 await asyncio.wait_for(asyncio.shield(bridge.task), 3)
                 return
-            channel.members.append(other)  # Joining human immediately fences queued output.
+            fence = mixer._exclusive_fence
+            channel.members.append(other)  # Joining human immediately silences queued output.
             count = len(sent)
-            await writer._send_fenced(latest, time.monotonic() + 0.25)
-            assert len(sent) == count and not latest.fence.current()
+            assert latest and not mixer.read().strip(b'\0')
+            assert len(sent) == count and (fence is None or not fence.current())
             print(f'{"Azure" if live else "Loopback"}: authorized PCM in; {count} audible SDK UDP packets; both transcripts verified; roster revokes')
         finally:
             player.cancel()

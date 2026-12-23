@@ -117,6 +117,7 @@ async def test_gateway_join_replays_voice(monkeypatch, tmp_path, scenario):
     def init_voice(vc, _, target):
         vc.channel = target
         vc.sequence = vc.timestamp = vc._incr_nonce = 0
+        vc.encoder = discord.opus.Encoder()
         vc._connection = SimpleNamespace(ws=SimpleNamespace(_hook=None), hook=None, socket=object(),
             ssrc=99, secret_key=key, dave_session=None, mode='aead_xchacha20_poly1305_rtpsize',
             add_socket_listener=listeners.append, remove_socket_listener=listeners.remove, send_packet=sent.append)
@@ -162,10 +163,14 @@ async def test_gateway_join_replays_voice(monkeypatch, tmp_path, scenario):
         while connected.ongoing:
             await mixer_ready_to_read.wait()
             frame = vc.replay_mixer.read()
+            # Like discord.py's player: fenced frames hop to the loop, plain PCM
+            # (GPT-Live speech) is sent directly.
             if isinstance(frame, vm.FencedPCM):
                 await vc._send_fenced(frame, time.monotonic() + 0.25)
-                if frame.strip(b'\0'):
-                    listening.set()
+            elif frame.strip(b'\0'):
+                vc.send_audio_packet(frame)
+            if frame.strip(b'\0'):
+                listening.set()
             await asyncio.sleep(.02)
 
     async def wait_for(predicate):

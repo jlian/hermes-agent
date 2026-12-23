@@ -39,7 +39,7 @@ class Playout:
 
     def __init__(self, mixer):
         self._mixer = mixer
-        self.child = mixer.create_committed_speech(gain=1.0, on_packet=self._handed_off)
+        self.child = mixer.create_committed_speech(gain=1.0, on_packet=self._handed_off, direct=True)
         # Absolute byte positions in the child's stream, which advances on clear() too.
         self._accepted = 0
         self._handed = 0

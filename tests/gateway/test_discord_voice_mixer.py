@@ -61,6 +61,21 @@ class TestVoiceMixerCore:
         child.feed(b'\x00\x40' * (vm.FRAME_SIZE // 2))
         assert mx.read().strip(b'\0')
 
+    def test_direct_speech_skips_the_loop_hop_but_stops_when_the_call_is_revoked(self):
+        mx = vm.VoiceMixer()
+        handed = []
+        current = [True]
+        child = mx.create_committed_speech(gain=1, on_packet=lambda begin, end: handed.append(end), direct=True)
+        assert mx.reserve_speech_stream(child, lambda: current[0])
+        child.feed(b'\x00\x20' * vm.FRAME_SIZE)
+        frame = mx.read()
+        # Plain PCM goes straight to discord.py's sender; nothing waits on the gateway loop.
+        assert not isinstance(frame, vm.FencedPCM) and frame.strip(b'\0')
+        assert handed == [vm.FRAME_SIZE] and child.played
+        current[0] = False
+        assert mx.read() == vm.SILENCE_FRAME
+        assert child.buffered_bytes == 0
+
     def test_empty_mixer_returns_silence_frames(self):
         mx = vm.VoiceMixer()
         for _ in range(5):

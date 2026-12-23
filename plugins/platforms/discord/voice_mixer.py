@@ -171,8 +171,13 @@ class StreamSpeechChild:
 class CommittedSpeechChild(StreamSpeechChild):
     """Remember whether speech was handed to the packet writer, not just read."""
 
-    def __init__(self, *, gain: float, on_packet=None, on_pcm=None):
+    def __init__(self, *, gain: float, on_packet=None, on_pcm=None, direct: bool = False):
         super().__init__("committed-reply", gain=gain)
+        # Direct speech is checked against its call in read() and sent straight from
+        # discord.py's player thread, like Grok's stream, instead of hopping through
+        # the gateway loop. A busy loop then can't drop it; at most one frame may
+        # follow a revocation.
+        self.direct = direct
         self.played = False
         self.sent_frames = 0
         self.frame_audible = False
@@ -280,10 +285,11 @@ class VoiceMixer(discord.AudioSource):
                 return
             self._speech.append(child)
 
-    def create_committed_speech(self, *, gain: float, on_packet=None, on_pcm=None) -> CommittedSpeechChild:
+    def create_committed_speech(self, *, gain: float, on_packet=None, on_pcm=None,
+                                direct: bool = False) -> CommittedSpeechChild:
         # The gateway plugin and bundled bridge can load under separate module names.
         # Use the same class that this mixer's packet callbacks and revocation recognize.
-        return CommittedSpeechChild(gain=gain, on_packet=on_packet, on_pcm=on_pcm)
+        return CommittedSpeechChild(gain=gain, on_packet=on_packet, on_pcm=on_pcm, direct=direct)
 
     def reserve_speech_stream(self, child: CommittedSpeechChild, call_is_current: Callable[[], bool]) -> bool:
         """A starving reply still owns the only speech slot until its turn releases it."""
@@ -441,6 +447,10 @@ class VoiceMixer(discord.AudioSource):
                         if on_pcm is not None:
                             on_pcm(data)
                     on_send = handoff
+                if isinstance(owner, CommittedSpeechChild) and owner.direct:
+                    if on_send is not None:
+                        on_send()
+                    return pcm
                 return FencedPCM(pcm, fence, on_send)
             return pcm
 

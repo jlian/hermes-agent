@@ -1,10 +1,11 @@
-"""Record what held the gateway when a call's speech could not be sent.
+"""Record what held the gateway while a call was live.
 
-Discord speech frames hop through the call's event loop with a 250 ms send
-deadline, so a loop held longer than that drops audio. A watchdog thread
-beats the loop every tick. When the loop misses its beat, the trace keeps the
-loop thread's stack while it is still blocked. When the watchdog itself wakes
-late, the whole interpreter was held (GIL or CPU), not just the loop.
+GPT-Live speech is sent from discord.py's player thread, so a busy loop no
+longer drops it, but a held loop still delays provider events, handoffs and
+captions. A watchdog thread beats the loop every tick. When the loop misses
+its beat, the trace keeps the loop thread's stack while it is still blocked.
+When the watchdog itself wakes late, the whole interpreter was held (GIL or
+CPU), not just the loop.
 """
 from __future__ import annotations
 
