@@ -17,9 +17,10 @@ from plugins.platforms.discord.voice_mixer import _require_numpy
 
 from .wire import FRAME_BYTES, audio_append
 
-# 10 s of 24 kHz PCM16 mono, including the receiver's unread backlog. The
-# receiver keeps an utterance intact through an event-loop stall and the pump
-# sends it back to back, so a second or two behind is a catch-up, not damage.
+# 10 s of 24 kHz PCM16 mono. The receiver keeps an utterance intact through an
+# event-loop stall and the pump sends it back to back, so falling behind is a
+# catch-up. Past the bound the oldest audio is dropped, never the session:
+# GPT-Live copes with a clipped start far better than with a reset.
 MAX_PENDING_BYTES = 480_000
 QUIET_GAP_SECONDS = 0.35
 VOICED_STD = 400
@@ -44,10 +45,6 @@ def voiced_windows(pcm: bytes) -> list[bool]:
     samples = np.frombuffer(pcm, dtype='<i2').astype(np.float32)
     return [bool(samples[i:i + FRAME_BYTES // 2].std() >= VOICED_STD)
             for i in range(0, len(samples) - FRAME_BYTES // 2 + 1, FRAME_BYTES // 2)]
-
-
-class MicOverrun(Exception):
-    """Caller audio fell more than the bound behind; the request is damaged."""
 
 
 @dataclass
@@ -90,6 +87,7 @@ class MicPump:
         self._on_fresh_input = on_fresh_input
         self._running = running
         self._pending = bytearray()
+        self.dropped_bytes = 0
         self._capture = None
         # A standby wake hands over its pre-roll when this pump starts.
         self._wake = wake
@@ -115,8 +113,6 @@ class MicPump:
         while self._running():
             now = loop.time()
             self.bridge._refresh_grants()
-            if self._quiet_since is None and (backlog := self.backlog_bytes()) > MAX_PENDING_BYTES:
-                raise MicOverrun(f'backlog_ms={backlog // 48} late_ms={round((now - tick) * 1000)}')
             self._collect(now)
             if self._quiet_since is not None and now - self._quiet_since >= QUIET_GAP_SECONDS:
                 self._quiet_since = None
@@ -161,8 +157,9 @@ class MicPump:
             if self._wake is not None and self._pending and self._capture != incoming:
                 self._pending.clear()  # Wake pre-roll continues only in its own stream.
             pcm = to_foundry(frame.pcm)
-            if len(self._pending) + len(pcm) > MAX_PENDING_BYTES:
-                raise MicOverrun
+            if (excess := len(self._pending) + len(pcm) - MAX_PENDING_BYTES) > 0:
+                del self._pending[:excess]
+                self.dropped_bytes += excess
             if self.activity.observe(pcm, now):
                 self._on_activity(now)
             self._pending.extend(pcm)

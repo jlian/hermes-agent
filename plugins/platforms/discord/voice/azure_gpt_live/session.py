@@ -22,7 +22,7 @@ from .binding import TranscriptLedger
 from .config import INSTRUCTIONS, RECOVERY_INSTRUCTIONS
 from .handoff import Handoffs
 from .idle import IdleAction, VoiceIdleTimer
-from .mic import MAX_PENDING_BYTES, MicOverrun, MicPump
+from .mic import MicPump
 from .playout import Playout, PlayoutStalled
 from .stall import StallWatch
 from .trace import VoiceTrace
@@ -43,7 +43,7 @@ class Outcome(StrEnum):
     IDLE = 'idle_timeout'
     STANDBY = 'standby'                # Idle with standby on: Azure closes, Discord stays.
     WORK_TIMEOUT = 'work_timeout'
-    MIC_OVERRUN = 'mic_overrun'        # Damaged request; recoverable with a fresh session.
+    RECOVERY_FAILED = 'recovery_failed'  # A replacement session could not start.
     TRANSPORT_LOST = 'transport_lost'  # Socket dropped, or the provider lost its upstream.
     PROVIDER_ENDED = 'provider_ended'  # session.closed for another reason.
     FAILED = 'failed'                  # Protocol or provider error.
@@ -103,9 +103,6 @@ class ProviderSession:
     async def _send_raw(self, message: str) -> None:
         async with asyncio.timeout(6):
             await self.ws.send(message)
-
-    def mic_backlogged(self) -> bool:
-        return self.mic is not None and self.mic.backlog_bytes() > MAX_PENDING_BYTES
 
     @property
     def busy(self) -> bool:
@@ -223,14 +220,13 @@ class ProviderSession:
             for task in (*tasks, captions):
                 await _cancel(task)
             await _cancel(self.retry_notice)
+            if self.mic.dropped_bytes:
+                self.trace('input_dropped', ms=self.mic.dropped_bytes // 48)
 
     async def _finished(self, task: asyncio.Task, name: str) -> Outcome:
         if task.cancelled():
             return Outcome.STOPPED
         exc = task.exception()
-        if isinstance(exc, MicOverrun):
-            self.trace('input_overrun', detail=str(exc))
-            return Outcome.MIC_OVERRUN
         if exc is not None:
             raise exc
         if name == 'reader':

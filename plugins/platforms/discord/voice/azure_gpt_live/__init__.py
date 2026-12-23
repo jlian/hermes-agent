@@ -5,7 +5,7 @@ Modules:
 - ``history``: the bounded, permission-checked Discord text that seeds a session.
 - ``wire``: documented GPT-Live events parsed into frozen dataclasses; client event builders.
 - ``playout``: non-blocking, in-order handoff of provider PCM to the Discord mixer thread.
-- ``mic``: the paced caller audio sender, overrun detection and quiet-gap recovery gate.
+- ``mic``: the paced caller audio sender (drop-oldest past its bound) and quiet-gap recovery gate.
 - ``binding``: timed transcripts and binding each delegation to the caller's words once.
 - ``handoff``: routing a bound delegation to a native card, a follow-up, or a new Hermes turn.
 - ``idle``: call inactivity and delegated-work limits.

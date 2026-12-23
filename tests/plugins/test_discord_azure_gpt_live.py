@@ -82,9 +82,8 @@ async def test_gpt_live_denied_caller_never_gets_capture(capture):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(('burst_frames', 'slow_control', 'close_codes'), [
-    (505, False, ()), (1010, False, ()), (505, True, ()), (0, False, (1011,)),
-    (0, False, (1011, 1011)), (0, False, (1008,)),
-], ids=['bridge-queue', 'receiver-queue', 'stalled-control', 'socket-drop', 'repeat-drop', 'policy-close'])
+    (0, True, (1011,)), (0, False, (1011,)), (0, False, (1011, 1011)), (0, False, (1008,)),
+], ids=['stalled-control', 'socket-drop', 'repeat-drop', 'policy-close'])
 async def test_provider_recovery_keeps_discord_call(
         capture, monkeypatch, tmp_path, burst_frames, slow_control, close_codes):
     adapter, receiver, _, push, _, _ = capture
@@ -452,6 +451,40 @@ async def test_mic_pump_sends_caller_speech_through_event_loop_stalls(stall):
                    on_fresh_input=lambda: None, running=lambda: loop.time() - started < 3.0)
     await pump.run()
     assert pump.backlog_bytes() < 48_000 // 2
+
+
+@pytest.mark.asyncio
+async def test_mic_backlog_past_the_bound_drops_oldest_audio_not_the_session():
+    import numpy as np
+
+    from plugins.platforms.discord.voice.azure_gpt_live.mic import MAX_PENDING_BYTES, MicPump
+    from plugins.platforms.discord.voice.receiver import ChainedPCM
+
+    loop = asyncio.get_running_loop()
+    frame = 960  # 20 ms of 24 kHz mono PCM16.
+    stereo = lambda level: np.repeat(np.frombuffer(_tone(level, 20), dtype='<i2'), 4).tobytes()
+    backlog = [stereo(1000)] * 20 + [stereo(3000)] * (MAX_PENDING_BYTES // frame)
+    polled = False
+
+    def poll():
+        nonlocal polled
+        frames, polled = ([] if polled else [ChainedPCM(1, 7, 0, pcm, None) for pcm in backlog]), True
+        return 1, 1, frames
+
+    receiver = SimpleNamespace(poll_chained_pcm=poll, chained_backlog_bytes=lambda _owner: 0,
+                               stream_is_current=lambda *_: True)
+    bridge = SimpleNamespace(receiver=receiver, owner=7, capture_generation=1, _refresh_grants=lambda: None,
+                             _current=lambda *_: True, _speaker_allowed=lambda _owner: True)
+    sent = []
+
+    async def send(message):
+        sent.append(np.frombuffer(base64.b64decode(json.loads(message)['audio']), dtype='<i2'))
+
+    pump = MicPump(bridge, send, recovering=False, on_activity=lambda _now: None, on_quiet_gap=lambda: None,
+                   on_fresh_input=lambda: None, running=lambda: len(sent) < 5)
+    await pump.run()
+    assert pump.dropped_bytes == 20 * frame
+    assert [int(abs(chunk).max()) for chunk in sent] == [3000] * 5
 
 
 @pytest.mark.asyncio

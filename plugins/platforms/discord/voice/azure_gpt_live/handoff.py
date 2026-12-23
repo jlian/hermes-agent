@@ -75,8 +75,7 @@ class Handoffs:
         while not session.ledger.settled(session.loop.time(), opened):
             await asyncio.sleep(.05)
         generation = bridge._capture_generation()
-        if (not session.running() or not generation or not bridge._speaker_allowed(bridge.owner)
-                or session.mic_backlogged()):
+        if not session.running() or not generation or not bridge._speaker_allowed(bridge.owner):
             return
         bound = session.ledger.bind(event.delegation_id, event.offset_ms, parent_at_event=parent_at_event)
         session.trace('delegation_bound', delegation_id=event.delegation_id, matched=bool(bound.text))

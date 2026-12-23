@@ -29,13 +29,13 @@ _NOTICES = {
     Outcome.IDLE: ('idle_disconnect_posted', 'Voice disconnected due to inactivity.'),
     Outcome.WORK_TIMEOUT: ('work_timeout_posted',
                            'Voice disconnected after waiting too long for a reply. Check this thread for updates.'),
-    Outcome.MIC_OVERRUN: ('mic_overrun_posted', 'Voice couldn’t recover. Use /voice join to reconnect.'),
+    Outcome.RECOVERY_FAILED: ('recovery_failed_posted', 'Voice couldn’t recover. Use /voice join to reconnect.'),
     Outcome.TRANSPORT_LOST: ('provider_disconnect_posted',
                              'Voice lost the provider connection again. Use /voice join to reconnect.'),
     Outcome.PROVIDER_ENDED: ('provider_disconnect_posted', 'The voice session ended. Use /voice join to reconnect.'),
     Outcome.FAILED: ('provider_disconnect_posted', 'The voice session ended. Use /voice join to reconnect.'),
 }
-_RECOVERABLE = frozenset({Outcome.MIC_OVERRUN, Outcome.TRANSPORT_LOST})
+_RECOVERABLE = frozenset({Outcome.TRANSPORT_LOST})
 
 
 class FoundryInput(ChainedInput):
@@ -292,7 +292,7 @@ class FoundryInput(ChainedInput):
         except RuntimeError:
             if not recovering:
                 raise
-            outcome = Outcome.MIC_OVERRUN  # The replacement session could not start.
+            outcome = Outcome.RECOVERY_FAILED
         finally:
             if outcome is not Outcome.STANDBY:  # A parked call keeps listening for its wake.
                 self.receiver.update_capture_grants(frozenset())
