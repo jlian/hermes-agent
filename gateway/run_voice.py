@@ -605,12 +605,27 @@ class GatewayVoiceMixin(GatewayVoiceRealtimeMixin):
     def _steer_foundry_turn(self, guild_id, user_id, generation, request, correction, *, adapter) -> bool:
         """Spoken input may steer only the running consult it is answering."""
         target = self._foundry_running_turn(guild_id, user_id, generation, request, adapter=adapter)
-        if target is None or not callable(getattr(target[2], 'steer', None)):
-            return False
+        return target is not None and self._steer_foundry_target(target, correction)
+
+    def _steer_foundry_target(self, target, correction) -> bool:
         _, event, agent = target
-        return self._steer_running_agent(agent, self._steer_text_with_origin(correction, event))
+        return (callable(getattr(agent, 'steer', None))
+                and self._steer_running_agent(agent, self._steer_text_with_origin(correction, event)))
 
     async def _route_foundry_followup(self, guild_id, user_id, generation, request, utterance, *, adapter, is_current):
+        from gateway.profile_scope_prefetch import prefetched_profile_scopes
+
+        # Authorizing the caller binds their profile scope, which reads profile files; this route
+        # authorizes several times, so read them once off the loop (a 477 ms loop stall in a call).
+        source = self._voice_channel_source(adapter, guild_id, user_id)
+        homes = [] if source is None else [self._authorization_home_for_source(source),
+                                           self._resolve_profile_home_for_source(source)]
+        async with prefetched_profile_scopes(homes):
+            return await self._route_foundry_followup_scoped(
+                guild_id, user_id, generation, request, utterance, adapter=adapter, is_current=is_current)
+
+    async def _route_foundry_followup_scoped(self, guild_id, user_id, generation, request, utterance, *,
+                                             adapter, is_current):
         target = self._foundry_running_turn(guild_id, user_id, generation, request, adapter=adapter)
         utterance = utterance.strip()
         if target is None or not is_current() or not utterance or utterance.startswith('/'):
@@ -620,7 +635,7 @@ class GatewayVoiceMixin(GatewayVoiceRealtimeMixin):
         if prefix is None:
             if _VOICE_BARE_ACK.fullmatch(utterance):
                 return 'Could you say the full change you want to make?'
-            if self._steer_foundry_turn(guild_id, user_id, generation, request, utterance, adapter=adapter):
+            if self._steer_foundry_target(target, utterance):
                 return 'Got it. I passed that to the running task.'
             return 'I couldn’t update the running task.'
 

@@ -1973,3 +1973,37 @@ class TestPcmToWav:
             assert w.getframerate() == 16000
             # 48kHz -> 16kHz is a 3x decimation of a 1s clip.
             assert w.getnframes() == 16000
+
+
+@pytest.mark.asyncio
+async def test_foundry_followup_reads_profile_scope_off_the_loop(tmp_path, monkeypatch):
+    """Authorizing a spoken steer binds the caller's profile scope; its file reads must not stall the call."""
+    from gateway.run import _profile_runtime_scope
+    from terminal_backends import terminal_scope
+
+    home = tmp_path / "profiles" / "beta"
+    home.mkdir(parents=True)
+    (home / "config.yaml").write_text("terminal:\n  env: local\n", encoding="utf-8")
+    loop_thread, build_threads, lookups = threading.get_ident(), [], []
+    monkeypatch.setattr(terminal_scope, "build_profile_terminal_scope",
+                        lambda *_a, **_k: build_threads.append(threading.get_ident()) or {"TERMINAL_ENV": "local"})
+    runner = _make_runner(tmp_path)
+    agent = SimpleNamespace(steer=MagicMock(return_value=True))
+    target = (SimpleNamespace(), SimpleNamespace(), agent)
+
+    def running_turn(*_args, **_kwargs):
+        lookups.append(1)
+        with _profile_runtime_scope(home):  # what _authorize_voice_capture binds
+            return target
+
+    monkeypatch.setattr(runner, "_voice_channel_source", lambda *_a: SimpleNamespace())
+    monkeypatch.setattr(runner, "_authorization_home_for_source", lambda _s: home)
+    monkeypatch.setattr(runner, "_resolve_profile_home_for_source", lambda _s: home)
+    monkeypatch.setattr(runner, "_foundry_running_turn", running_turn)
+    monkeypatch.setattr(runner, "_steer_text_with_origin", lambda text, _event: text)
+    monkeypatch.setattr(runner, "_steer_running_agent", lambda agent, text: agent.steer(text))
+    reply = await runner._route_foundry_followup(111, 42, "one-call", "request", "Make it shorter.",
+                                                 adapter=SimpleNamespace(), is_current=lambda: True)
+    assert "passed that" in reply
+    assert build_threads and loop_thread not in build_threads
+    assert len(lookups) == 1
