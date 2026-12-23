@@ -885,7 +885,21 @@ edited independently, even when they overlap. A gap of at least 900 ms in that s
 provider transcript starts a new message when they next speak. The caller has a microphone
 icon and display name by default; the assistant has no label. A private diagnostic text trace is
 saved on the gateway host. The bridge warns and hangs up after two minutes without caller
-activity, with no fixed client-side call duration or automatic rejoin.
+activity, with no fixed client-side call duration or automatic rejoin. GPT-Live greets the
+caller when a call starts.
+
+Set `standby: true` under `discord.azure_gpt_live` to park an idle call instead of hanging up:
+
+```yaml
+discord:
+  azure_gpt_live:
+    standby: true
+```
+
+After two minutes without caller activity, Hermes closes the Azure session but stays in the
+Discord voice channel and listens locally. Speaking or unmuting starts a new Azure session
+seeded with the latest chat text, and the speech that woke it (up to 10 seconds) is sent along,
+so GPT-Live answers it without a greeting. Azure has no billed idle time while parked.
 
 GPT-Live handles conversational interruptions, speaking style, and ordinary clarifications.
 The Discord bridge plays the provider's audio in order; microphone activity alone doesn't
