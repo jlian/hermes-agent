@@ -140,6 +140,20 @@ class TestGenerateTitle:
         with patch("hermes_cli.config.load_config_readonly", side_effect=RuntimeError("bad config")):
             assert _title_language() == ""
 
+    def test_title_request_prefers_short_names(self, fake_llm):
+        fake_llm.push_aux(Text('{"title": "Thread titles"}'))
+        assert generate_title("Can we make auto-thread titles shorter?") == "Thread titles"
+
+        messages = fake_llm.aux_requests()[0]["messages"]
+        prompt = next(message["content"] for message in messages if message["role"] == "system")
+        assert "Prefer 1 to 2 words" in prompt
+        assert "never more than 5" in prompt
+        examples = [json.loads(line.removeprefix("Good: "))["title"].split()
+                    for line in prompt.splitlines() if line.startswith("Good: ")]
+        assert any(len(words) == 1 for words in examples)
+        assert any(len(words) == 2 for words in examples)
+        assert all(1 <= len(words) <= 5 for words in examples)
+
     def test_generate_title_disables_reasoning(self, fake_llm):
         """The titling pass must explicitly disable thinking (#91927).
 
