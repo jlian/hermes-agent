@@ -271,37 +271,34 @@ def test_playout_keeps_a_normal_burst_whole_and_in_order():
     # A provider burst well past real time while Discord reads nothing.
     levels = [1000 + 100 * index for index in range(30)]
     for level in levels:
-        accepted = playout.accept(_tone(level, 100))
-        assert not accepted.dropped_backlog_ms and not accepted.dropped_silence_ms
+        assert playout.accept(_tone(level, 100))
     assert playout.queued_ms == 3000 and playout.draining
     assert _played_levels(mixer, 150, levels) == levels
 
 
-def test_playout_overflow_drops_only_the_stale_backlog_and_keeps_speaking():
+def test_playout_stalled_past_the_bound_fails_without_dropping_speech():
     from plugins.platforms.discord.voice.azure_gpt_live import playout as module
 
     mixer = VoiceMixer()
     playout = module.Playout(mixer)
     assert playout.reserve(lambda: True)
     for _ in range(int(module.MAX_QUEUED_SECONDS * 10)):
-        assert not playout.accept(_tone(2000, 100)).dropped_backlog_ms
-    fresh = playout.accept(_tone(3000, 100))
-    assert fresh.dropped_backlog_ms == module.MAX_QUEUED_SECONDS * 1000
-    assert fresh.queued_ms == 100
-    assert _played_levels(mixer, 10, {2000, 3000}) == [3000]
+        playout.accept(_tone(2000, 100))
+    with pytest.raises(module.PlayoutStalled):
+        playout.accept(_tone(3000, 100))
+    assert playout.queued_ms == module.MAX_QUEUED_SECONDS * 1000
 
 
-def test_playout_compacts_only_silence_behind_a_backlog():
-    from plugins.platforms.discord.voice.azure_gpt_live import playout as module
+def test_playout_keeps_provider_pauses_behind_a_backlog():
+    from plugins.platforms.discord.voice.azure_gpt_live.playout import Playout
 
     mixer = VoiceMixer()
-    playout = module.Playout(mixer)
+    playout = Playout(mixer)
     assert playout.reserve(lambda: True)
-    assert playout.accept(bytes(4800)).queued_ms == 100  # A short pause plays as-is.
-    playout.accept(_tone(2000, 600))
-    dropped = playout.accept(bytes(4800))
-    assert dropped.dropped_silence_ms == 100 and dropped.queued_ms == 700
-    assert playout.accept(_tone(2500, 100)).queued_ms == 800  # Speech is never compacted.
+    assert playout.accept(_tone(2000, 600))
+    assert not playout.accept(bytes(4800))
+    assert playout.accept(_tone(2500, 100))
+    assert playout.queued_ms == 800
     assert _played_levels(mixer, 40, {2000, 2500}) == [2000, 2500]
 
 

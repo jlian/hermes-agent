@@ -23,7 +23,7 @@ from .config import INSTRUCTIONS, RECOVERY_INSTRUCTIONS
 from .handoff import Handoffs
 from .idle import IdleAction, VoiceIdleTimer
 from .mic import MAX_PENDING_BYTES, MicOverrun, MicPump
-from .playout import Playout
+from .playout import Playout, PlayoutStalled
 from .trace import VoiceTrace
 from .wire import (Closed, DelegationCreated, OutputAudio, ProtocolError, ProviderError, Started, Transcript,
                    client_event, parse)
@@ -134,7 +134,7 @@ class ProviderSession:
         except Exception as exc:  # health: allow BLE001 -- every session failure becomes an Outcome the bridge acts on
             outcome = self._classify(exc)
             log.warning('Discord Azure GPT-Live ended (reason=%s queued_ms=%d)',
-                        str(exc) if isinstance(exc, (BridgeFailure, ProtocolError)) else type(exc).__name__,
+                        str(exc) if isinstance(exc, (BridgeFailure, ProtocolError, PlayoutStalled)) else type(exc).__name__,
                         self.playout.queued_ms)
             if not self.started.is_set():
                 raise RuntimeError('Foundry WebSocket did not start') from None
@@ -284,16 +284,10 @@ class ProviderSession:
         self.trace('session_closed', reason=event.reason)
 
     def _on_audio(self, event: OutputAudio) -> None:
-        accepted = self.playout.accept(event.pcm)
+        audible = self.playout.accept(event.pcm)
         self.bridge.received_audio += len(event.pcm)
-        if accepted.audible:
+        if audible:
             self.last_mouth = self.loop.time()
-        if accepted.dropped_backlog_ms:
-            log.warning('Discord GPT-Live playout fell behind; dropped %d ms of queued speech',
-                        accepted.dropped_backlog_ms)
-            self.trace('playout_overrun', dropped_ms=accepted.dropped_backlog_ms, queued_ms=accepted.queued_ms)
-        elif accepted.dropped_silence_ms:
-            self.trace('playout_silence_dropped', dropped_ms=accepted.dropped_silence_ms)
 
     def _on_transcript(self, event: Transcript) -> None:
         now = self.loop.time()

@@ -4,28 +4,18 @@ The provider reader calls :meth:`Playout.accept` and never waits: playback runs
 on discord.py's sender thread, which drains the committed speech child at 20 ms
 per packet. Playback starts with the first complete Discord frame.
 
-GPT-Live paces its output close to real time, so a deep queue means Discord
-stopped reading (a paused or reconnecting player), not a normal provider burst.
-Two bounds keep that visible and finite:
-
-* Provider silence arriving behind more than ``SILENCE_SLACK_SECONDS`` of queued
-  audio is dropped. This shortens a pause; it never removes speech.
-* Speech that would exceed ``MAX_QUEUED_SECONDS`` means the queue is already
-  that far behind the live model. The stale backlog is dropped as one block,
-  reported to the caller of ``accept``, and the fresh audio plays. Arbitrary
-  samples are never removed from inside the queue, and the call is never left
-  connected but silent.
+Like Microsoft's GPT-Live samples, every chunk plays in order and nothing is
+skipped. A backlog past ``MAX_QUEUED_SECONDS`` means Discord stopped reading,
+so :meth:`Playout.accept` raises :class:`PlayoutStalled` and the session ends
+visibly instead of growing without bound.
 """
 from __future__ import annotations
-
-from dataclasses import dataclass
 
 from plugins.platforms.discord.voice.grok_audio import upsample_24k_mono_to_48k_stereo
 from plugins.platforms.discord.voice_mixer import FRAME_SIZE, _require_numpy
 
 DISCORD_BYTES_PER_SECOND = 48_000 * 2 * 2
-MAX_QUEUED_SECONDS = 4.0
-SILENCE_SLACK_SECONDS = 0.5
+MAX_QUEUED_SECONDS = 30.0
 AUDIBLE_LEVEL = 96
 
 
@@ -33,12 +23,8 @@ def _ms(size: int) -> int:
     return round(size * 1000 / DISCORD_BYTES_PER_SECOND)
 
 
-@dataclass(frozen=True, slots=True)
-class Accepted:
-    audible: bool
-    queued_ms: int
-    dropped_silence_ms: int = 0
-    dropped_backlog_ms: int = 0
+class PlayoutStalled(RuntimeError):
+    """Discord has not read the call's speech for longer than the backlog bound."""
 
 
 class Playout:
@@ -76,24 +62,20 @@ class Playout:
         """
         return self._handed < self._audible_end and self.child.buffered_bytes >= FRAME_SIZE
 
-    def accept(self, pcm24: bytes) -> Accepted:
+    def accept(self, pcm24: bytes) -> bool:
+        """Queue provider PCM; return whether it carried audible speech."""
         np = _require_numpy()
         size = len(pcm24) * 4
         if not size:
-            return Accepted(False, self.queued_ms)
+            return False
+        queued = self.child.buffered_bytes
+        if queued + size > MAX_QUEUED_SECONDS * DISCORD_BYTES_PER_SECOND:
+            raise PlayoutStalled(f'playout_stalled queued_ms={_ms(queued)}')
         samples = np.frombuffer(pcm24, dtype='<i2').astype(np.int32)
         voiced = np.flatnonzero(np.abs(samples) > AUDIBLE_LEVEL)
-        queued = self.child.buffered_bytes
-        if not voiced.size and queued + size > SILENCE_SLACK_SECONDS * DISCORD_BYTES_PER_SECOND:
-            return Accepted(False, _ms(queued), dropped_silence_ms=_ms(size))
-        dropped = 0
-        if queued + size > MAX_QUEUED_SECONDS * DISCORD_BYTES_PER_SECOND:
-            dropped = self.child.buffered_bytes
-            self.child.clear()  # Advances the child's position; absolute offsets stay valid.
         if voiced.size:
             self._audible_end = self._accepted + 8 * int(voiced[-1]) + 1
         self.child.feed(upsample_24k_mono_to_48k_stereo(pcm24))
         self._accepted += size
-        queued = self.child.buffered_bytes
-        self.peak_bytes = max(self.peak_bytes, queued)
-        return Accepted(bool(voiced.size), _ms(queued), dropped_backlog_ms=_ms(dropped))
+        self.peak_bytes = max(self.peak_bytes, self.child.buffered_bytes)
+        return bool(voiced.size)
