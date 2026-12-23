@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import faulthandler
+import gc
 import logging
 import os
 import signal
@@ -1766,6 +1767,10 @@ class GatewayStartupMixin:
         self._start_spawn_background_watchers()
         from hermes_cli.observability.shared_metrics_startup import record_process_ready
         record_process_ready("gateway_boot", background=True)
+        # A full cyclic GC walks every tracked object under the GIL: the startup heap made it a ~0.5 s
+        # whole-process freeze on a Pi (live voice stalled). Those objects live as long as the process.
+        gc.collect()
+        gc.freeze()
         logger.info("Press Ctrl+C to stop")
         return True
 

@@ -460,7 +460,6 @@ async def test_mic_backlog_past_the_bound_drops_oldest_audio_not_the_session():
     from plugins.platforms.discord.voice.azure_gpt_live.mic import MAX_PENDING_BYTES, MicPump
     from plugins.platforms.discord.voice.receiver import ChainedPCM
 
-    loop = asyncio.get_running_loop()
     frame = 960  # 20 ms of 24 kHz mono PCM16.
     stereo = lambda level: np.repeat(np.frombuffer(_tone(level, 20), dtype='<i2'), 4).tobytes()
     backlog = [stereo(1000)] * 20 + [stereo(3000)] * (MAX_PENDING_BYTES // frame)
