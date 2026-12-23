@@ -11,7 +11,7 @@ import asyncio
 from collections.abc import Callable
 
 FRAME_BYTES = 960  # 20 ms, 24 kHz mono PCM16
-MAX_WAKE_PCM = 40 * FRAME_BYTES  # 800 ms; discard, never send a clipped request
+MAX_WAKE_PCM = 500 * FRAME_BYTES  # 10 s while the provider connects; past it the oldest audio goes
 
 
 def voiced_frame(pcm: bytes) -> bool:
@@ -32,14 +32,13 @@ class StandbyWake:
         self.wake = asyncio.Event()
         self.pcm = bytearray()
         self.binding: tuple[int, int, int, int] | None = None
-        self.damaged = False
         self.last_mic = float('-inf')
         self.next_offset = 0
         self.was_muted: bool | None = None
 
     def arm(self) -> None:
         self.receiver.discard_pending()  # Never capture the old provider's unread request tail.
-        self.triggered = self.damaged = False
+        self.triggered = False
         self.wake.clear()
         self.pcm.clear()
         self.binding = None
@@ -56,8 +55,6 @@ class StandbyWake:
             self.wake.set()  # Also wake the supervisor when the exact call is revoked.
 
     def _discard(self) -> None:
-        if self.triggered and self.pcm:
-            self.damaged = True
         self.pcm.clear()
         self.binding = None
 
@@ -73,7 +70,7 @@ class StandbyWake:
         epoch, pause, frames = self.receiver.poll_chained_pcm()
         if muted is not False or (self.binding and not self.receiver.stream_is_current(*self.binding)):
             self._discard()
-        if muted is not False or self.damaged:
+        if muted is not False:
             return
         now = asyncio.get_running_loop().time()
         if not self.triggered and now - self.last_mic > .10:
@@ -89,8 +86,6 @@ class StandbyWake:
             binding = (epoch, pause, frame.ssrc, frame.user_id)
             if self.binding and (binding != self.binding or frame.offset != self.next_offset):
                 self._discard()
-            if self.damaged:
-                return
             self._feed(self.convert(frame.pcm), binding, now)
             self.next_offset = frame.offset + len(frame.pcm)
 
@@ -101,10 +96,8 @@ class StandbyWake:
                 self.pcm.clear()
                 self.binding = None
                 continue
-            if len(self.pcm) + len(chunk) > MAX_WAKE_PCM:
-                self._discard()
-                return
             self.pcm.extend(chunk)
+            del self.pcm[:max(0, len(self.pcm) - MAX_WAKE_PCM)]
             self.binding = binding
             self.last_mic = now
             if len(self.pcm) >= 3 * FRAME_BYTES and not self.triggered:
@@ -118,7 +111,7 @@ class StandbyWake:
             self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)
             self.task = None
-        pcm, binding, damaged = bytes(self.pcm), self.binding, self.damaged
+        pcm, binding = bytes(self.pcm), self.binding
         self.pcm.clear()
         self.binding = None
-        return pcm, binding, damaged
+        return pcm, binding

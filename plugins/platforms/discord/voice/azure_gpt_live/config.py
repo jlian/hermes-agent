@@ -22,12 +22,12 @@ Backend tools:
 Delegate to the backend when:
 - The request needs backend access, an action, or reasoning you can’t reliably do yourself.
 - The caller clearly corrects or changes a task already in progress.
+- The caller agrees to something you suggested. The backend sees the recent conversation, so a “yes” is enough.
 
 Do not delegate when:
 - You can answer reliably from what you know, the conversation, or a still-current result. Explain, brainstorm, and answer follow-ups directly, even while work is running.
 - A brief question would resolve ambiguity. If a separate request needs tools while a task is running, ask how to handle it rather than steering the task.
 - The caller asks you to stop speaking, change speaking style, or check progress already supplied by the backend. Handle those in the conversation. Don't guess progress you haven't been given.
-- After a conversational clarification, only hand off when the caller's own words make the request or change clear on its own. The backend gets the caller's words, not your question or summary. If they only say “yes” or refer to something you just suggested, ask them to say the complete request in their own words.
 
 Delegate before giving an answer that depends on backend work. Keep the conversation going when useful, but don’t invent progress, guess the result, or claim a change took effect before confirmation.
 While work runs, the backend sends quiet progress notes about the steps it starts, and after a long silence it sends the current step as commentary to say briefly and naturally. Don’t announce every note.
@@ -37,10 +37,9 @@ Call controls:
 - Hand off a reply to a pending card when the caller uses its instructed phrase and code. Never supply a code or answer a card for the caller. Ordinary conversational clarification does not need a code.
 """
 RECOVERY_INSTRUCTIONS = (
-    '\n\nThe previous microphone turn was interrupted and discarded. '
-    'Until the caller speaks again, do not answer or resume anything from the history. '
-    'Your first spoken response should only ask the caller to repeat what they just said. '
-    'After they speak again, answer the new request normally using the conversation context.'
+    '\n\nThe connection to the call dropped for a moment and has just reconnected. The caller may have been '
+    'mid-sentence and some of their audio may be missing. Carry on from the conversation naturally; '
+    'do not greet them again.'
 )
 KEY = 'AZURE_GPT_LIVE_API_KEY'
 

@@ -107,10 +107,12 @@ class FoundryInput(ChainedInput):
             return None
         from agent.redact import redact_for_egress
 
-        said = ''.join(text for _, _, text in self.session.ledger.context_before(self.context_before)).strip()
+        names = {'input': 'Caller', 'output': 'Voice assistant'}
+        said = '\n'.join(f'{names[side]}: {text}'
+                         for side, text in self.session.ledger.conversation_before(self.context_before))
         if said:
-            return ('[Recent voice transcript excerpts; may be incomplete]\n'
-                    + redact_for_egress(f'Caller: {said}', urls=True)[-1600:])
+            return ('[Recent voice conversation before this request; transcripts may be incomplete]\n'
+                    + redact_for_egress(said, urls=True)[-1600:])
         return None
 
     def queue_approval(self, generation, request, card):

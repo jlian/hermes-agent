@@ -196,20 +196,24 @@ async def test_standby_waits_for_delegated_work_to_finish(capture, monkeypatch, 
 
 
 @pytest.mark.asyncio
-async def test_standby_overflow_requests_repeat_instead_of_sending_partial_speech(capture, monkeypatch, tmp_path):
+async def test_standby_wake_keeps_long_speech_during_handshake(capture, monkeypatch, tmp_path):
     _, _, _, push, _, _ = capture
     async with standby_call(capture, monkeypatch, tmp_path, initially_muted=False) as call, asyncio.timeout(4):
         first, _ = await call.sessions.get()
         assert await call.closed.get() is first
         await first.wait_closed()
-        push(frames(5))
-        await call.sessions.get()
-        push(frames(41, 5))  # Overflows the bounded wake buffer before session.started.
+        speech = frames(46)  # Past the old 800 ms wake cap that discarded the request.
+        push(speech[:5])
+        second, _ = await call.sessions.get()
+        push(speech[5:])
         call.resume_start.set()
-        assert await call.notices.get() == 'I missed part of that. Could you repeat it?'
-        assert call.mic.empty()
-        assert call.closed.empty()
-        assert not call.bridge.ended
+        wire = bytearray()
+        while len(wire) < len(azure_gpt_live.to_foundry(b''.join(speech))):
+            ws, pcm = await call.mic.get()
+            assert ws is second
+            wire.extend(pcm)
+        assert wire == azure_gpt_live.to_foundry(b''.join(speech))
+        assert call.notices.empty()
 
 
 @pytest.mark.asyncio

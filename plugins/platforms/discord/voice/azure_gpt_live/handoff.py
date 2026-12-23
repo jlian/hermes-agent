@@ -11,15 +11,17 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import replace
 
 from ..foundry_cards import is_spoken_card_reply
 from ..foundry_reply import ReplySpeechStream
 from .wire import DelegationCreated, commentary_frames
 
 log = logging.getLogger(__name__)
-UNBOUND = ('No new caller words reached the backend for this handoff; nothing was started. If the caller '
-           'already asked for this, that request is being handled. Otherwise ask them to say the '
-           'request in their own words.')
+ALREADY_RUNNING = ('Hermes is already working on the caller\'s request ("{request}"); this handoff joins it. '
+                   'Its progress and result will arrive here.')
+# GPT-Live handed off with no new caller words, e.g. after "yes" to its own suggestion.
+FROM_CONVERSATION = 'Act on what the caller just agreed to or asked for in the recent voice conversation.'
 RESUMED = ('The connection to you was reset, but Hermes is still working on the caller\'s earlier request '
            '("{request}"). Its progress and result will arrive here. Do not ask the caller to repeat that request.')
 SLASH_IN_VOICE = 'Slash commands are only available in text.'
@@ -35,7 +37,7 @@ class Handoffs:
         self.reply_stream = ReplySpeechStream()
         self.active_turn = None  # The Hermes turn this session speaks for.
         self.active_delegation: str | None = None  # Its delegation; None for a resumed turn.
-        self._followup_running = False
+        self._followup_lock = asyncio.Lock()  # One follow-up at a time, in order; none dropped.
         self._card_speech_through = float('-inf')
         self._update_lock = asyncio.Lock()  # Orders Hermes updates; never blocks mic or reader.
 
@@ -44,7 +46,7 @@ class Handoffs:
     def on_delegation(self, event: DelegationCreated) -> None:
         if event.target != 'client' or not self.session.ledger.claim(event.delegation_id):
             return
-        worker = asyncio.create_task(self._handle(event, parent_at_event=self.bridge.pending_turn))
+        worker = asyncio.create_task(self._handle(event))
         self.workers.add(worker)
         worker.add_done_callback(self._done)
 
@@ -69,7 +71,7 @@ class Handoffs:
             session.last_commentary = session.loop.time()
             session.trace('commentary_sent', delegation_id=delegation_id, content=frame)
 
-    async def _handle(self, event: DelegationCreated, *, parent_at_event) -> None:
+    async def _handle(self, event: DelegationCreated) -> None:
         session, bridge = self.session, self.bridge
         opened = session.loop.time()
         while not session.ledger.settled(session.loop.time(), opened):
@@ -77,19 +79,19 @@ class Handoffs:
         generation = bridge._capture_generation()
         if not session.running() or not generation or not bridge._speaker_allowed(bridge.owner):
             return
-        bound = session.ledger.bind(event.delegation_id, event.offset_ms, parent_at_event=parent_at_event)
+        bound = session.ledger.bind(event.delegation_id, event.offset_ms)
         session.trace('delegation_bound', delegation_id=event.delegation_id, matched=bool(bound.text))
-        if not bound.text:
-            # Quiet context: GPT-Live repeats handoffs for words it already handed
-            # off, and speaking a retry over that was the bridge talking for it.
-            await session.send('session.thinking.append', event_id=session.next_event_id('unbound'),
-                               delegation_id=bound.delegation_id, content=UNBOUND)
-            session.trace('thinking_sent', delegation_id=bound.delegation_id, content=UNBOUND)
-            return
         pending = bridge.pending_turn
-        if bound.parent is not pending:
-            return  # Words spoken during an earlier turn must not reach a later one.
         live = pending is not None and pending[0] == generation and not pending[2].done()
+        if not bound.text:
+            # GPT-Live decided this needs Hermes; trust it. A repeat joins the running turn.
+            if live:
+                note = ALREADY_RUNNING.format(request=pending[1][:200])
+                await session.send('session.thinking.append', event_id=session.next_event_id('joined'),
+                                   delegation_id=bound.delegation_id, content=note)
+                session.trace('thinking_sent', delegation_id=bound.delegation_id, content=note)
+                return
+            bound = replace(bound, text=FROM_CONVERSATION, first_start_ms=event.offset_ms)
         if live and self._answer_card(bound.text, pending):
             return
         if is_spoken_card_reply(bound.text):
@@ -133,8 +135,6 @@ class Handoffs:
     # -- Hermes turns ---------------------------------------------------
 
     async def _follow_up(self, bound, pending, generation) -> None:
-        if self._followup_running:
-            return
         if bound.text.startswith('/'):
             await self.speak(bound.delegation_id, SLASH_IN_VOICE)
             return
@@ -148,14 +148,13 @@ class Handoffs:
                     and generation == bridge._capture_generation() and bridge._speaker_allowed(bridge.owner)
                     and not self._card_waiting(pending))
 
-        self._followup_running = True
-        try:
+        async with self._followup_lock:
+            if not is_current():
+                return
             reply = await route(bridge.guild_id, bridge.owner, generation, pending[1], bound.text,
                                 is_current=is_current)
             if reply and is_current():
                 await self.speak(bound.delegation_id, reply)
-        finally:
-            self._followup_running = False
 
     async def _new_turn(self, bound, generation) -> None:
         bridge, session = self.bridge, self.session
@@ -191,8 +190,6 @@ class Handoffs:
         await session.send('session.thinking.append', event_id=session.next_event_id('resumed'),
                            delegation_id=None, content=note)
         session.trace('thinking_sent', delegation_id=None, content=note)
-        # The reseeded provider stays quiet until fresh input; this result is ours to say.
-        session.allow_retry_speech = True
         await self._finish_turn(pending, None)
 
     async def _finish_turn(self, owned, delegation_id: str | None) -> None:

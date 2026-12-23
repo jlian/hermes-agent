@@ -32,7 +32,6 @@ from .wire import (Closed, DelegationCreated, OutputAudio, ProtocolError, Provid
 log = logging.getLogger(__name__)
 START_TIMEOUT_SECONDS = 6.0
 CLOSE_ACK_SECONDS = 1.0
-RETRY_PROMPT = 'I missed part of that. Could you repeat it?'
 # Close codes a reconnect can fix; others (e.g. 1008 policy) end the call.
 _TRANSIENT_CLOSE_CODES = frozenset({1000, 1001, 1011, 1012, 1013, 1014})
 
@@ -72,12 +71,8 @@ class ProviderSession:
         self.clean = False
         self.ws: ClientConnection  # Bound by run() for the session's lifetime.
         self.captions = None
-        # A reseeded provider may greet from history. Until fresh caller input,
-        # keep it quiet except for the retry prompt we explicitly request.
-        self.fresh_input = not (recovering or woke)
-        self.allow_retry_speech = False
-        self.quiet_gap = asyncio.Event()
-        self.retry_notice: asyncio.Task | None = None
+        # A standby wake reseeds from history; the caller woke it, so it answers them, not the history.
+        self.fresh_input = not woke
         self.idle_warning: asyncio.Task | None = None
         self.last_mouth = self.last_commentary = float('-inf')
         self.idle_timer = VoiceIdleTimer(self.loop.time(), idle_seconds=idle.IDLE_SECONDS,
@@ -109,14 +104,12 @@ class ProviderSession:
         return bool(self.handoffs.workers) or self.bridge.pending_turn is not None
 
     def _standby_busy(self, now: float) -> bool:
-        """Standby also waits for a casual answer, or the retry cue after a damaged wake."""
+        """Standby also waits for a casual answer to finish."""
         if self.standby is None:
             return False
         mic = self.mic
         last_mic = mic.activity.last_voiced if mic is not None else float('-inf')
-        return ((mic is not None and mic.damaged_wake and self.retry_notice is None)
-                or now - max(self.last_mouth, self.ledger.last_input_at, last_mic) < .75
-                or self.playout.draining)
+        return now - max(self.last_mouth, self.ledger.last_input_at, last_mic) < .75 or self.playout.draining
 
     # -- lifecycle ------------------------------------------------------
 
@@ -200,10 +193,9 @@ class ProviderSession:
 
     async def _live(self, reader: asyncio.Task) -> Outcome:
         self.idle_timer.caller_activity(self.loop.time())
-        self.mic = MicPump(self.bridge, self._send_raw, recovering=self.recovering,
-                           on_activity=self.idle_timer.caller_activity,
-                           on_quiet_gap=self.quiet_gap.set, on_fresh_input=self._fresh_input,
-                           running=self.running, wake=self.standby if self.woke else None)
+        self.mic = MicPump(self.bridge, self._send_raw, on_activity=self.idle_timer.caller_activity,
+                           on_fresh_input=self._fresh_input, running=self.running,
+                           wake=self.standby if self.woke else None)
         tasks = {asyncio.create_task(self.mic.run()): 'mic', asyncio.create_task(self._control()): 'control'}
         self.handoffs.resume_turn()
         captions = (asyncio.create_task(self._pump_captions(self.captions))
@@ -219,7 +211,6 @@ class ProviderSession:
             self.closing = True
             for task in (*tasks, captions):
                 await _cancel(task)
-            await _cancel(self.retry_notice)
             if self.mic.dropped_bytes:
                 self.trace('input_dropped', ms=self.mic.dropped_bytes // 48)
 
@@ -272,10 +263,7 @@ class ProviderSession:
     def _admitted(self, event) -> bool:
         if self.fresh_input:
             return True
-        if isinstance(event, (DelegationCreated, ProviderError)) or (
-                isinstance(event, Transcript) and event.side == 'input'):
-            return isinstance(event, ProviderError)
-        return self.allow_retry_speech
+        return isinstance(event, ProviderError)
 
     def _on_started(self, _event: Started) -> None:
         self.started.set()
@@ -293,7 +281,7 @@ class ProviderSession:
 
     def _on_transcript(self, event: Transcript) -> None:
         now = self.loop.time()
-        self.ledger.add(event.side, event.fragment, now=now, parent=self.bridge.pending_turn)
+        self.ledger.add(event.side, event.fragment, now=now)
         self.trace(event.side, fragment=event.fragment)
         if self.captions is not None:
             self.captions.append(event.side, *event.fragment)
@@ -321,8 +309,6 @@ class ProviderSession:
         while self.running():
             now = self.loop.time()
             await self.handoffs.flush_updates()
-            if self.quiet_gap.is_set() and self.retry_notice is None and self.started.is_set():
-                await self._request_retry()
             # Delegated work also holds the call while its reply finishes playing.
             draining = timer.busy_since is not None and (now - self.last_commentary < 2.5 or self.playout.draining)
             action = timer.check(now, busy=self.busy or draining or self._standby_busy(now))
@@ -341,14 +327,6 @@ class ProviderSession:
                 self._warn_idle()
             await asyncio.sleep(.02)
         return None
-
-    async def _request_retry(self) -> None:
-        if not self.bridge._speaker_allowed(self.bridge.owner):
-            return
-        self.retry_notice = asyncio.create_task(self.bridge.post_notice(self, 'mic_retry_posted', RETRY_PROMPT))
-        self.allow_retry_speech = True
-        await self.send('session.commentary.append', event_id='mic-retry', delegation_id=None, content=RETRY_PROMPT)
-        self.trace('mic_retry_requested')
 
     def _warn_idle(self) -> None:
         seconds = round(idle.IDLE_WARNING_SECONDS)

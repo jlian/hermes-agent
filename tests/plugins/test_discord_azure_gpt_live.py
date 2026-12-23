@@ -81,11 +81,9 @@ async def test_gpt_live_denied_caller_never_gets_capture(capture):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(('burst_frames', 'slow_control', 'close_codes'), [
-    (0, True, (1011,)), (0, False, (1011,)), (0, False, (1011, 1011)), (0, False, (1008,)),
-], ids=['stalled-control', 'socket-drop', 'repeat-drop', 'policy-close'])
-async def test_provider_recovery_keeps_discord_call(
-        capture, monkeypatch, tmp_path, burst_frames, slow_control, close_codes):
+@pytest.mark.parametrize('close_codes', [(1011,), (1011, 1011), (1008,)],
+                         ids=['socket-drop', 'repeat-drop', 'policy-close'])
+async def test_provider_recovery_keeps_discord_call(capture, monkeypatch, tmp_path, close_codes):
     adapter, receiver, _, push, _, _ = capture
     monkeypatch.setattr('hermes_constants.get_hermes_home', lambda: tmp_path)
     monkeypatch.setattr('speech.voice.live_policy.voice_section', dict)
@@ -97,15 +95,8 @@ async def test_provider_recovery_keeps_discord_call(
     adapter._is_allowed_user = lambda *a, **kw: True
     adapter._voice_input_authorizer = lambda *a: True
     damaged = asyncio.Event()
-    fresh_pcm = asyncio.Event()
-    repeat = asyncio.Event()
-    control_blocked = asyncio.Event()
-    release_control = asyncio.Event()
     reply = asyncio.Event()
-    requests = []
-    sessions = []
-    closed = []
-    notices = []
+    requests, sessions, starts, closed, notices, spoken = [], [], [], [], [], []
     mixer = VoiceMixer()
     bridge = azure_gpt_live.FoundryInput(adapter, 7, receiver, 42, url='', deployment='test')
     bridge.enable_capture()
@@ -119,63 +110,40 @@ async def test_provider_recovery_keeps_discord_call(
     channel = SimpleNamespace(id=8, guild=guild, send=notice, permissions_for=lambda _: SimpleNamespace(
         view_channel=True, read_message_history=True, send_messages=True))
     adapter._client = SimpleNamespace(get_channel=lambda _: channel, get_guild=lambda _: guild)
-    if slow_control:
-        from websockets.asyncio.client import ClientConnection
-        original_send = ClientConnection.send
-
-        async def hold_retry(connection, message, *args, **kwargs):
-            if json.loads(message).get('event_id') == 'mic-retry':
-                control_blocked.set()
-                await release_control.wait()
-            return await original_send(connection, message, *args, **kwargs)
-
-        monkeypatch.setattr(ClientConnection, 'send', hold_retry)
 
     async def consult(guild, user, text, *, call_generation, **kwargs):
         requests.append(text)
         bridge.complete_turn(user, call_generation, text, 'Fresh answer.', interrupted=False)
 
     async def peer(ws):
-        assert json.loads(await ws.recv())['type'] == 'session.start'
+        start = json.loads(await ws.recv())
+        assert start['type'] == 'session.start'
         assert len(sessions) < 2
         number = len(sessions)
         sessions.append(ws)
+        starts.append(start['session']['instructions'])
         await ws.send(json.dumps({'type': 'session.started'}))
         if number == 1 and len(close_codes) == 2:
             await ws.close(code=close_codes[1])
             return
-        if number == 1:
-            await ws.send(json.dumps({'type': 'session.output_transcript.delta', 'start_ms': 0,
-                                      'end_ms': 100, 'delta': 'Unsolicited seeded greeting.'}))
         heard = False
         async for message in ws:
             event = json.loads(message)
             if event['type'] == 'session.input_audio.append' and not heard:
-                if number == 1 and not (repeat.is_set() or control_blocked.is_set()):
-                    # A Discord mic can keep sending small nonzero samples while
-                    # the caller is quiet. Pace that noise on the bridge's clock.
-                    push([(b'\x08\x00' * 48 + b'\xf8\xff' * 48) * 20])
-                pcm = base64.b64decode(event['audio'])
-                if not pcm.strip(b'\x00'):
+                if not base64.b64decode(event['audio']).strip(b'\x00'):
                     continue
                 heard = True
-                if number == 1:
-                    assert b'\x00\x40' not in pcm, 'stale mic audio crossed the provider reset'
-                    assert b'\x00\x20' in pcm, 'quiet mic noise crossed the recovery gate'
-                    fresh_pcm.set()
                 await ws.send(json.dumps({'type': 'session.input_transcript.delta', 'start_ms': 100,
                                           'end_ms': 250, 'delta': ['Clipped request', 'Fresh request'][number]}))
                 await ws.send(json.dumps({'type': 'session.delegation.created', 'offset_ms': 300,
                                           'delegation': {'id': 'd-1', 'target': 'client'}}))
                 if number == 0:
                     damaged.set()
-                    if close_codes:
-                        await ws.close(code=close_codes[0])
-                        return
+                    await ws.close(code=close_codes[0])
+                    return
             elif event['type'] == 'session.commentary.append':
-                if number == 1 and 'repeat' in event['content'].casefold():
-                    repeat.set()
-                elif number == 1 and event['content'] == 'Fresh answer.':
+                spoken.append(event['content'])
+                if event['content'] == 'Fresh answer.':
                     reply.set()
             elif event['type'] == 'session.close':
                 closed.append(number)
@@ -212,25 +180,81 @@ async def test_provider_recovery_keeps_discord_call(
                 vc.disconnect.assert_awaited_once_with(force=True)
                 assert 7 not in adapter._voice_clients
                 assert len(notices) == 1 and '/voice join' in notices[0]
-                assert len(sessions) == len(close_codes) and not requests and not repeat.is_set()
+                assert len(sessions) == len(close_codes) and not requests
                 return
-            if burst_frames:
-                push([b'\x00\x40' * 1920] * burst_frames)
-            await asyncio.wait_for((control_blocked if slow_control else repeat).wait(), 4)
+            await async_wait_until(lambda: len(sessions) == 2, timeout=4)
             assert not bridge.ended and adapter._voice_clients[7] is vc
-            assert requests == []
-            assert bridge.transcripts['output'] == []
+            # The replacement session hears the caller as-is; GPT-Live decides what was missed.
             push([(b'\x00\x20' * 48 + b'\x00\xe0' * 48) * 20] * 2)
-            if slow_control:
-                await asyncio.wait_for(fresh_pcm.wait(), 1)
-                release_control.set()
-                await asyncio.wait_for(repeat.wait(), 2)
             await asyncio.wait_for(reply.wait(), 3)
             assert requests == ['Fresh request']
+            assert 'reconnected' in starts[1] and 'reconnected' not in starts[0]
+            assert not notices and not any('repeat' in text.casefold() for text in spoken)
         finally:
-            release_control.set()
             await bridge.close()
-    assert closed == ([0, 1] if burst_frames else [1])
+    assert closed == [1]
+
+
+@pytest.mark.asyncio
+async def test_gpt_live_handoffs_reach_hermes_with_the_conversation_and_never_vanish():
+    from collections import deque
+
+    from plugins.platforms.discord.voice.azure_gpt_live.binding import TranscriptLedger
+    from plugins.platforms.discord.voice.azure_gpt_live.bridge import FoundryInput
+    from plugins.platforms.discord.voice.azure_gpt_live.handoff import FROM_CONVERSATION, Handoffs
+    from plugins.platforms.discord.voice.azure_gpt_live.wire import DelegationCreated
+
+    loop = asyncio.get_running_loop()
+    ledger, sent, requests = TranscriptLedger(), [], []
+    session = SimpleNamespace(loop=loop, ledger=ledger, running=lambda: True, closing=False, trace=lambda *a, **k: None,
+                              mic=None, next_event_id=str, last_commentary=float('-inf'))
+
+    async def send(kind, **fields):
+        sent.append((kind, fields['delegation_id'], fields['content']))
+
+    async def callback(_guild, user, text, *, call_generation, **_):
+        requests.append((text, FoundryInput.recent_voice_context(bridge, user, call_generation, text)))
+
+    session.send = send
+    bridge = SimpleNamespace(owner=42, guild_id=7, pending_turn=None, approval_card=None, clarify_card=None,
+                             context_before=None, session=session, _turn_updates=deque(),
+                             _capture_generation=lambda: 1, _speaker_allowed=lambda _user: True, current=lambda *_: True,
+                             adapter=SimpleNamespace(_voice_input_callback=callback))
+    handoffs = Handoffs(bridge, session)
+    earlier = loop.time() - 1
+
+    async def hand_off(ident, offset, *, starts_turn=True):
+        worker = asyncio.create_task(handoffs._handle(DelegationCreated(ident, 'client', offset)))
+        if starts_turn:
+            await async_wait_until(lambda: bridge.pending_turn is not None, timeout=3)
+        else:
+            await worker
+        return worker
+
+    # "Yes" to GPT-Live's own suggestion: Hermes gets the suggestion as context.
+    ledger.add('output', (0, 900, 'Want me to check the disk too?'), now=earlier)
+    ledger.add('input', (1000, 1200, 'Yes.'), now=earlier)
+    first = await hand_off('d-1', 1300)
+    assert requests[-1][0] == 'Yes.'
+    assert 'Voice assistant: Want me to check the disk too?' in requests[-1][1]
+    # A repeated handoff with no new words joins the running turn instead of being refused.
+    await hand_off('d-2', 1400, starts_turn=False)
+    assert sent[-1][:2] == ('session.thinking.append', 'd-2') and 'already working' in sent[-1][2]
+    assert len(requests) == 1
+    # Words spoken while that turn ran become the next turn once it finishes.
+    ledger.add('input', (5000, 5400, 'Also check memory.'), now=earlier)
+    bridge.pending_turn[2].set_result('Disk is fine.')
+    await first
+    assert ('session.commentary.append', 'd-1', 'Disk is fine.') in sent
+    second = await hand_off('d-3', 5500)
+    assert requests[-1][0] == 'Also check memory.'
+    bridge.pending_turn[2].set_result('Memory is fine.')
+    await second
+    # A handoff with no new words and no running turn still reaches Hermes, with the conversation.
+    third = await hand_off('d-4', 9000)
+    assert requests[-1][0] == FROM_CONVERSATION and 'Caller: Yes. Also check memory.' in requests[-1][1]
+    bridge.pending_turn[2].set_result('Done.')
+    await third
 
 
 @pytest.mark.asyncio
@@ -447,7 +471,7 @@ async def test_mic_pump_sends_caller_speech_through_event_loop_stalls(stall):
             time.sleep(stall)  # A blocked event loop while the caller keeps talking.
             next_stall = loop.time() + (.3 if stall < 1 else float('inf'))
 
-    pump = MicPump(bridge, send, recovering=False, on_activity=lambda _now: None, on_quiet_gap=lambda: None,
+    pump = MicPump(bridge, send, on_activity=lambda _now: None,
                    on_fresh_input=lambda: None, running=lambda: loop.time() - started < 3.0)
     await pump.run()
     assert pump.backlog_bytes() < 48_000 // 2
@@ -479,7 +503,7 @@ async def test_mic_backlog_past_the_bound_drops_oldest_audio_not_the_session():
     async def send(message):
         sent.append(np.frombuffer(base64.b64decode(json.loads(message)['audio']), dtype='<i2'))
 
-    pump = MicPump(bridge, send, recovering=False, on_activity=lambda _now: None, on_quiet_gap=lambda: None,
+    pump = MicPump(bridge, send, on_activity=lambda _now: None,
                    on_fresh_input=lambda: None, running=lambda: len(sent) < 5)
     await pump.run()
     assert pump.dropped_bytes == 20 * frame

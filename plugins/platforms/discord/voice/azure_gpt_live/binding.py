@@ -4,8 +4,9 @@
 provider timeline, never the request text. The caller's input transcript can
 still be arriving, so each delegation waits for a short, bounded settle window,
 then binds the utterance that ends at its offset. Fragments are consumed when
-bound, so overlapping delegations never share words. The bound request freezes
-the parent turn that was live when the words were heard.
+bound, so overlapping delegations never share words. Both sides of the
+conversation before the request travel with it as context, so a handoff after
+"yes" to GPT-Live's own suggestion still makes sense to Hermes.
 """
 from __future__ import annotations
 
@@ -46,7 +47,6 @@ class BoundRequest:
     delegation_id: str
     text: str
     first_start_ms: int | None
-    parent: object  # The Hermes turn that was live when these words were spoken.
 
 
 @dataclass
@@ -55,17 +55,14 @@ class TranscriptLedger:
 
     input: list[Fragment] = field(default_factory=list)
     output: list[Fragment] = field(default_factory=list)
-    _parents: dict[Fragment, object] = field(default_factory=dict)
     _consumed_through: int = -1
     _seen: set[str] = field(default_factory=set)
     last_input_at: float = float('-inf')
 
-    def add(self, side: str, fragment: Fragment, *, now: float, parent: object) -> None:
+    def add(self, side: str, fragment: Fragment, *, now: float) -> None:
         getattr(self, side).append(fragment)
         if side == 'input':
             self.last_input_at = now
-            if parent is not None:
-                self._parents[fragment] = parent
 
     def claim(self, delegation_id: str) -> bool:
         """True once per delegation ID; providers may repeat events."""
@@ -79,18 +76,29 @@ class TranscriptLedger:
             return False
         return now - opened_at >= SETTLE_MAX_SECONDS or now - self.last_input_at >= SETTLE_QUIET_SECONDS
 
-    def bind(self, delegation_id: str, offset_ms: int, *, parent_at_event: object) -> BoundRequest:
+    def bind(self, delegation_id: str, offset_ms: int) -> BoundRequest:
         fragments = [part for part in self.input if part[1] > self._consumed_through]
         selected = delegation_fragments(fragments, offset_ms)
         text = delegation_request(fragments, offset_ms)
-        parent = next((self._parents[part] for part in reversed(selected) if part in self._parents),
-                      parent_at_event)
         if text:
             self._consumed_through = max(
                 [self._consumed_through, *(end for _, end, _ in fragments if end <= offset_ms + _OFFSET_SLACK_MS)])
-        return BoundRequest(delegation_id, text, selected[0][0] if selected else None, parent)
+        return BoundRequest(delegation_id, text, selected[0][0] if selected else None)
 
-    def context_before(self, before_ms: int, *, limit: int = 32) -> list[Fragment]:
-        """Caller fragments that ended before ``before_ms`` and belong to no Hermes turn."""
-        rows = [part for part in self.input if part[1] <= before_ms and part not in self._parents]
-        return sorted(rows)[-limit:]
+    def conversation_before(self, before_ms: int, *, limit: int = 64) -> list[tuple[str, str]]:
+        """Both sides' turns that ended before ``before_ms``, oldest first, as (side, text)."""
+        rows = sorted([(*part, 'input') for part in self.input if part[1] <= before_ms]
+                      + [(*part, 'output') for part in self.output if part[1] <= before_ms])[-limit:]
+        turns: list[tuple[str, str]] = []
+        last_end = None
+        for start, end, text, side in rows:
+            if turns and turns[-1][0] == side:
+                joined = turns[-1][1]
+                # Deltas of one utterance abut in time; a gap means a new utterance.
+                if start > last_end and joined[-1:].strip() and text[:1].strip():
+                    joined += ' '
+                turns[-1] = (side, joined + text)
+            else:
+                turns.append((side, text))
+            last_end = end
+        return [(side, text.strip()) for side, text in turns if text.strip()]

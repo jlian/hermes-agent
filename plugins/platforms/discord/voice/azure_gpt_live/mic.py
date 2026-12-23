@@ -5,7 +5,8 @@ packets while the caller is quiet, so the pump fills those ticks with silence:
 GPT-Live needs time to pass on its input timeline to take turns.
 
 The pump does not interpret speech. Local energy only feeds call inactivity,
-fresh-speech checks for native cards, and recovery after a damaged request.
+fresh-speech checks for native cards, and the onset that ends a standby wake's
+quiet start.
 """
 from __future__ import annotations
 
@@ -22,7 +23,6 @@ from .wire import FRAME_BYTES, audio_append
 # catch-up. Past the bound the oldest audio is dropped, never the session:
 # GPT-Live copes with a clipped start far better than with a reset.
 MAX_PENDING_BYTES = 480_000
-QUIET_GAP_SECONDS = 0.35
 VOICED_STD = 400
 ACTIVITY_RUN_MS = 60
 
@@ -75,15 +75,14 @@ class CallerActivity:
 class MicPump:
     """Send the owner's authorized capture, one frame per tick, until stopped."""
 
-    def __init__(self, bridge, send: Callable[[str], Awaitable[None]], *, recovering: bool,
-                 on_activity: Callable[[float], None], on_quiet_gap: Callable[[], None],
-                 on_fresh_input: Callable[[], None], running: Callable[[], bool], wake=None):
+    def __init__(self, bridge, send: Callable[[str], Awaitable[None]], *,
+                 on_activity: Callable[[float], None], on_fresh_input: Callable[[], None],
+                 running: Callable[[], bool], wake=None):
         self.bridge = bridge
         self.receiver = bridge.receiver
         self.send = send
         self.activity = CallerActivity()
         self._on_activity = on_activity
-        self._on_quiet_gap = on_quiet_gap
         self._on_fresh_input = on_fresh_input
         self._running = running
         self._pending = bytearray()
@@ -91,12 +90,7 @@ class MicPump:
         self._capture = None
         # A standby wake hands over its pre-roll when this pump starts.
         self._wake = wake
-        self.damaged_wake = False
-        # After a damaged request: discard until a real quiet gap, then admit
-        # only silence until a fresh voiced onset.
-        self._quiet_since: float | None = None
-        self._blank_until_onset = recovering
-        self._awaiting_onset = recovering or wake is not None
+        self._awaiting_onset = wake is not None
 
     def backlog_bytes(self) -> int:
         return len(self._pending) + self.receiver.chained_backlog_bytes(self.bridge.owner) // 4
@@ -104,29 +98,20 @@ class MicPump:
     async def run(self) -> None:
         loop = asyncio.get_running_loop()
         if self._wake is not None:
-            pre_roll, self._capture, self.damaged_wake = await self._wake.finish(take=True)
+            pre_roll, self._capture = await self._wake.finish(take=True)
             self._pending.extend(pre_roll)
-            self._blank_until_onset = self._blank_until_onset or self.damaged_wake
         tick = loop.time()
-        if self._blank_until_onset:
-            self._quiet_since = tick
         while self._running():
             now = loop.time()
             self.bridge._refresh_grants()
             self._collect(now)
-            if self._quiet_since is not None and now - self._quiet_since >= QUIET_GAP_SECONDS:
-                self._quiet_since = None
-                self._on_quiet_gap()
             payload = bytes(self._pending[:FRAME_BYTES])
             del self._pending[:FRAME_BYTES]
             if not self._running():
                 return
-            if self._awaiting_onset:
-                if payload and any(voiced_windows(payload)):
-                    self._awaiting_onset = False
-                    self._on_fresh_input()
-                elif self._blank_until_onset:
-                    payload = b''  # Quiet noise must not look like a fresh utterance.
+            if self._awaiting_onset and payload and any(voiced_windows(payload)):
+                self._awaiting_onset = False
+                self._on_fresh_input()
             await self.send(audio_append(payload.ljust(FRAME_BYTES, b'\x00')))
             # Speech captured during an event-loop stall is sent back to back until
             # caught up; pacing it in real time would delay the caller for the rest of the call.
@@ -141,12 +126,6 @@ class MicPump:
         epoch, pause, frames = self.receiver.poll_chained_pcm()
         for frame in frames:
             if not bridge._current((bridge.capture_generation, epoch, pause), frame):
-                continue
-            if self._quiet_since is not None:
-                # An open mic can deliver nonzero room noise forever: judge each
-                # 20 ms window, and discard the tail of the damaged utterance.
-                if frame.pcm is None or (frame.pcm and any(voiced_windows(to_foundry(frame.pcm)))):
-                    self._quiet_since = now
                 continue
             if frame.pcm is None:
                 self._pending.clear()  # The receiver ended this stream.
