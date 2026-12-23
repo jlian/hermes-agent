@@ -149,7 +149,7 @@ class FoundryInput(ChainedInput):
     # -- call binding ---------------------------------------------------
 
     def _speaker_allowed(self, user_id):
-        return user_id == self.owner and self.current() and super()._speaker_allowed(user_id)
+        return user_id == self.owner and self.current()
 
     def _capture_generation(self):
         return super()._capture_generation() if self.current() else None
@@ -211,8 +211,14 @@ class FoundryInput(ChainedInput):
         binding = self.adapter._voice_transport_guard(self.guild_id)
         mute = self.adapter._voice_reply_mutes.get(self.guild_id)
         vc = self.adapter._voice_clients[self.guild_id]
+        # Resolve profile and pairing policy once, before publishing the call grant
+        # to the receiver. The audio threads only consult live in-memory state.
+        if not super()._speaker_allowed(self.owner):
+            raise PermissionError('GPT-Live caller is not authorized for voice capture')
         self.current = lambda: (binding() and self.adapter._voice_receivers.get(self.guild_id) is self.receiver
                                 and self.adapter._voice_reply_mutes.get(self.guild_id) is mute
+                                and getattr(self.adapter, '_live_gate_version', None) == self.gate_version
+                                and self.owner in vc.channel.voice_states
                                 and private_owner(vc.channel, {'user_id': self.owner}) == self.owner)
         self.task = asyncio.create_task(self._run(mixer, key))
         readiness = asyncio.create_task(self.ready.wait())

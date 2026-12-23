@@ -68,6 +68,19 @@ async def test_seed_visible_history_checks_access_and_bounds_text():
 
 
 @pytest.mark.asyncio
+async def test_gpt_live_denied_caller_never_gets_capture(capture):
+    adapter, receiver, _, _, _, _ = capture
+    adapter._voice_reply_mutes = {}
+    adapter._voice_clients[7].channel.members = [SimpleNamespace(id=42, bot=False)]
+    adapter._voice_input_authorizer = lambda *_: False
+    bridge = azure_gpt_live.FoundryInput(adapter, 7, receiver, 42, url='', deployment='test')
+    bridge.enable_capture()
+    with pytest.raises(PermissionError):
+        await bridge.begin(VoiceMixer(), 'test-key')
+    assert not bridge._capture_allowed(42)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(('burst_frames', 'slow_control', 'close_codes'), [
     (54, False, ()), (110, False, ()), (54, True, ()), (0, False, (1011,)),
     (0, False, (1011, 1011)), (0, False, (1008,)),
@@ -592,7 +605,7 @@ def test_spoken_approval_only_resolves_the_card_named_by_its_code(monkeypatch):
     pytest.param(True, marks=pytest.mark.live, id='azure'),
     pytest.param('uptime', marks=pytest.mark.live, id='azure-uptime')])
 async def test_foundry_discord_audio(capture, monkeypatch, live, tmp_path):
-    from unittest.mock import AsyncMock
+    from unittest.mock import AsyncMock, Mock
 
     monkeypatch.setattr('hermes_constants.get_hermes_home', lambda: tmp_path)
     late_delegation = live == 'late-delegation'
@@ -685,7 +698,7 @@ async def test_foundry_discord_audio(capture, monkeypatch, live, tmp_path):
         writer_type = FencedVoiceClient
     adapter._voice_mixers = {7: mixer}
     adapter._is_allowed_user = lambda *a, **kw: True
-    adapter._voice_input_authorizer = lambda *a: True
+    adapter._voice_input_authorizer = Mock(return_value=True)
     bridge.enable_capture()
     denied_pcm = b'\x00\x40' * 1920
     push([denied_pcm], uid=42)  # Before the call has a grant.
@@ -1048,6 +1061,7 @@ async def test_foundry_discord_audio(capture, monkeypatch, live, tmp_path):
                 push([bytes(3840)] * 4)
                 await asyncio.wait_for(asyncio.shield(bridge.task), 3)
                 return
+            adapter._voice_input_authorizer.assert_called_once_with(7, 42)
             fence = mixer._exclusive_fence
             channel.members.append(other)  # Joining human immediately silences queued output.
             count = len(sent)

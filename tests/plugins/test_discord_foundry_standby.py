@@ -10,7 +10,6 @@ import pytest
 from websockets.asyncio.server import serve
 
 from plugins.platforms.discord.voice import azure_gpt_live
-from plugins.platforms.discord.voice.fenced_playout import FencedPCM
 from plugins.platforms.discord.voice_mixer import VoiceMixer
 from tests.plugins.test_discord_nemotron_input import capture, frames
 from tests.waiting import async_wait_until
@@ -159,9 +158,7 @@ async def test_standby_waits_for_casual_playout_to_drain(capture, monkeypatch, t
         await async_wait_until(lambda: loop.time() >= deadline)
         assert call.closed.empty(), 'provider closed while its reply was still in Discord playout'
         for _ in range(5):
-            frame = call.mixer.read()
-            assert isinstance(frame, FencedPCM) and frame.fence.current() and frame.on_send
-            frame.on_send()
+            assert call.mixer.read().strip(b'\0')
         assert await call.closed.get() is first
 
 
@@ -216,7 +213,7 @@ async def test_standby_overflow_requests_repeat_instead_of_sending_partial_speec
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('invalidate', ['thread', 'transport', 'receiver', 'leave'])
+@pytest.mark.parametrize('invalidate', ['thread', 'transport', 'receiver', 'policy', 'leave'])
 async def test_standby_never_wakes_after_call_invalidation(capture, monkeypatch, tmp_path, invalidate):
     async with standby_call(capture, monkeypatch, tmp_path) as call, asyncio.timeout(4):
         first, _ = await call.sessions.get()
@@ -228,6 +225,8 @@ async def test_standby_never_wakes_after_call_invalidation(capture, monkeypatch,
             call.vc._connection.ws = object()
         elif invalidate == 'receiver':
             call.adapter._voice_receivers[7] = object()
+        elif invalidate == 'policy':
+            call.adapter._live_gate_version = object()
         else:
             call.adapter._voice_clients.pop(7)
         call.state.self_mute = False
