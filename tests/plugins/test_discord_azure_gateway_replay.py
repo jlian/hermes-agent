@@ -2,9 +2,9 @@
 import asyncio
 import base64
 import json
+import math
 import re
 import struct
-import subprocess
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -190,9 +190,8 @@ async def test_gateway_join_replays_voice(monkeypatch, tmp_path, scenario):
         await ws.send(json.dumps({'type': f'session.{side}_transcript.delta', 'start_ms': begin,
                                   'end_ms': begin + 400, 'delta': body}))
 
-    say = await asyncio.to_thread(subprocess.check_output, ['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i',
-        'flite=text=hello world:voice=slt', '-ar', '24000', '-ac', '1', '-f', 's16le', '-'])
-    assert isinstance(say, bytes)
+    # ~1.2 s of voiced 24 kHz PCM16, the length of a spoken "hello world"; the replay checks delivery, not words.
+    say = b''.join(struct.pack('<h', int(4000 * math.sin(2 * math.pi * 220 * n / 24000))) for n in range(29640))
 
     async def audio(ws, samples):
         for i in range(0, len(samples), 4800):
