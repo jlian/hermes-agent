@@ -450,6 +450,38 @@ async def test_stall_watch_names_the_code_holding_the_call_loop():
     assert any(kind == 'loop_stall' and fields['ms'] >= 300 for kind, fields in events)
 
 
+@pytest.mark.asyncio
+async def test_stall_watch_names_the_thread_holding_the_interpreter(monkeypatch):
+    import gc
+    import threading
+    from plugins.platforms.discord.voice.azure_gpt_live import stall
+
+    monkeypatch.setattr(stall, 'GC_PAUSE_SECONDS', 0)
+    events = []
+    watch = stall.StallWatch(asyncio.get_running_loop(), lambda kind, **fields: events.append((kind, fields)))
+    started = time.perf_counter()
+    sum(range(2_000_000))
+    n = int(2_000_000 * .3 / (time.perf_counter() - started))
+
+    def hog_the_gil():
+        for _ in range(4):
+            sum(range(n))  # One C call: no other Python thread runs until it returns.
+
+    watch.start()
+    try:
+        await asyncio.sleep(.1)
+        hog = threading.Thread(target=hog_the_gil, name='turn-worker')
+        hog.start()
+        await asyncio.to_thread(hog.join)
+        gc.collect()
+        await asyncio.sleep(.2)
+    finally:
+        watch.stop()
+    stalls = [fields['threads'] for kind, fields in events if kind == 'process_stall']
+    assert any('hog_the_gil' in ' '.join(stack) for threads in stalls for stack in threads.values()), stalls
+    assert any(kind == 'gc_pause' for kind, _ in events), events
+
+
 def test_playout_from_a_closed_session_never_reaches_the_next_one():
     from plugins.platforms.discord.voice.azure_gpt_live.playout import Playout
 
