@@ -31,8 +31,10 @@ from discord.voice_state import VoiceConnectionState
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["answer", "slow-tool", "early-tool", "failed-send", "late-send",
-                                   "two-tools-stall", "foundry-two-tools", "foundry-answer"])
+                                   "two-tools-stall", "two-tools-short-stall", "foundry-two-tools", "foundry-answer"])
 async def test_spoken_packet_precedes_model_completion(setup, monkeypatch, tmp_path, mode):
+    short_stall = mode == 'two-tools-short-stall'
+    stalled = short_stall or mode == 'two-tools-stall'
     pre_tool = mode not in ("answer", "foundry-answer")
     (get_hermes_home() / "config.yaml").write_text(
         "discord:\n  voice_fx:\n    committed_reply_playout: true\n"
@@ -74,13 +76,16 @@ async def test_spoken_packet_precedes_model_completion(setup, monkeypatch, tmp_p
     event._voice_call_generation = adapter.voice_call_generation(1)
 
     stall_seen = asyncio.Event()
-    if mode == 'two-tools-stall':
+    if stalled:
         send_frame = vc._send_fenced
 
         async def stall_once(frame, deadline):
             if len(packets) == 1 and not stall_seen.is_set():
                 stall_seen.set()
-                await asyncio.Event().wait()  # the real sender times out this one frame
+                if short_stall:
+                    await asyncio.sleep(.075)  # late enough to bunch packets, below the send deadline
+                else:
+                    await asyncio.Event().wait()  # the real sender times out this one frame
             await send_frame(frame, deadline)
 
         vc._send_fenced = stall_once
@@ -222,7 +227,7 @@ async def test_spoken_packet_precedes_model_completion(setup, monkeypatch, tmp_p
         calls.append(request)
         if len(calls) == 1:
             body = model_chunks()
-        elif len(calls) == 2 and mode in ('two-tools-stall', 'foundry-two-tools'):
+        elif len(calls) == 2 and (stalled or mode == 'foundry-two-tools'):
             body = model_chunks(second)
         else:
             body = iter((chunk({'content': TAIL}, 'stop'), b'data: [DONE]\n\n'))
@@ -243,7 +248,7 @@ async def test_spoken_packet_precedes_model_completion(setup, monkeypatch, tmp_p
             assert [row['content'] for row in rows if row['role'] == 'assistant'] == [ordinary]
             return result
         kwargs = {'model': 'glimmer-local', 'messages': [{'role': 'user', 'content': 'Synthetic replay'}]}
-        for round_no in range(2 if mode in ('two-tools-stall', 'foundry-two-tools') else 1):
+        for round_no in range(2 if stalled or mode == 'foundry-two-tools' else 1):
             response = agent._interruptible_streaming_api_call(kwargs).choices[0].message
             assert response.tool_calls[0].function.name == "no_op"
             verdict = run_tool_round(
@@ -286,7 +291,7 @@ async def test_spoken_packet_precedes_model_completion(setup, monkeypatch, tmp_p
             assert not packets and not requests
             return
         assert speech is not None
-        if mode == 'two-tools-stall':
+        if stalled:
             await asyncio.wait_for(stall_seen.wait(), 5)
             # Let the second acknowledgment arrive while the first clip is stalled.
             release_tool.set()
@@ -297,7 +302,7 @@ async def test_spoken_packet_precedes_model_completion(setup, monkeypatch, tmp_p
             await GatewayTurnMixin._finish_discord_spoken_turn(speech, result, consumer_task)
             assert posted == [commentary, second]
             assert requests == [commentary, second, TAIL]
-            assert len(packets) == 5  # one expired frame, not the rest of the queue
+            assert len(packets) == (6 if short_stall else 5)  # only the expired frame may be dropped
             # Stock AudioPlayer catches up after a stall by bursting the remaining
             # frames. Guarded speech must resume at a steady cadence instead.
             from itertools import pairwise

@@ -11,10 +11,9 @@ import discord
 
 logger = logging.getLogger(__name__)
 
-# AudioPlayer catches up to its original clock after a slow send. Allow a little
-# catch-up, but not a wire burst of adjacent 20 ms speech frames.
-_RECOVERY_FRAME_SPACING = 0.018
-_RECOVERY_DURATION = 3.0
+# AudioPlayer catches up to its original clock even after a send that was slow
+# but did not time out. Pace against actual handoff, not the last attempt.
+_MIN_SPEECH_PACKET_SPACING = 0.018
 
 
 class PlayoutFence:
@@ -64,18 +63,22 @@ class FencedVoiceClient(discord.VoiceClient):
         if not isinstance(data, FencedPCM):
             return super().send_audio_packet(data, encode=encode)
 
-        now = time.monotonic()
-        if now < getattr(self, '_pace_voice_until', 0):
-            pause = _RECOVERY_FRAME_SPACING - (now - self._last_voice_send_start)
-            if pause > 0:
-                time.sleep(pause)  # SDK sender thread only; not the gateway loop.
-        self._last_voice_send_start = time.monotonic()
+        pause = _MIN_SPEECH_PACKET_SPACING - (time.monotonic() - getattr(self, '_last_speech_handoff', 0))
+        if pause > 0:
+            time.sleep(pause)  # SDK sender thread only; not the gateway loop.
         # AudioPlayer already paces PCM on its own thread. Only this frame's final
         # check, encode and nonblocking packet write run on the voice client's loop,
         # where Discord changes its UDP/WS state and the gateway changes turn/mute.
         # A sender-thread check before super() would leave a race during encoding.
         deadline = time.monotonic() + 0.25
-        send = self._send_fenced(data, deadline)
+        entered_loop = False
+
+        async def send_frame():
+            nonlocal entered_loop
+            entered_loop = True
+            await self._send_fenced(data, deadline)
+
+        send = send_frame()
         try:
             future = asyncio.run_coroutine_threadsafe(send, self.loop)
         except RuntimeError:  # loop closed before the player stopped
@@ -89,10 +92,10 @@ class FencedVoiceClient(discord.VoiceClient):
             # here as fatal and tears down the continuous mixer, dropping the rest
             # of the turn. Never retry an uncertain send; keep draining fresh frames.
             now = time.monotonic()
-            self._pace_voice_until = now + _RECOVERY_DURATION
             if now >= getattr(self, "_next_late_audio_log", 0):
                 self._next_late_audio_log = now + 30
-                logger.warning("Discord voice frame missed its send deadline; keeping the player running")
+                logger.warning("Discord voice frame missed its send deadline (%s); keeping the player running",
+                               "after loop entry" if entered_loop else "waiting for loop")
 
     async def _send_fenced(self, frame: FencedPCM, deadline: float) -> None:
         fence = frame.fence
@@ -109,4 +112,5 @@ class FencedVoiceClient(discord.VoiceClient):
             # The SDK swallows UDP OSError. Do not replay an uncertain delivery.
             if frame.on_send is not None:
                 frame.on_send()
+            self._last_speech_handoff = time.monotonic()
             super().send_audio_packet(opus, encode=False)

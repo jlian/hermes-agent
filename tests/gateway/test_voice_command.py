@@ -606,7 +606,7 @@ class TestVoiceChannelCommands:
         assert correction in agent.steer.call_args.args[0]
         history = [{'role': 'assistant', 'content': 'We chose Discord.'}]
         agent._session_messages = history
-        classify = MagicMock(return_value='aside')
+        classify = MagicMock(side_effect=AssertionError('Voice routing must not call a classifier.'))
         answer = MagicMock(return_value='It means a software release.')
         monkeypatch.setattr('agent.oneshot.run_oneshot', classify)
         monkeypatch.setattr('agent.side_question.answer_side_question', answer)
@@ -615,38 +615,36 @@ class TestVoiceChannelCommands:
         runner._bind_voice_input_callback(adapter)
         route = adapter._foundry_followup_callback
         question = 'What does that acronym stand for?'
-        async def followup(text=question, current=lambda: True):
+        async def followup(text=f'BY THE WAY, {question}', current=lambda: True):
             return await route(111, 42, 'one-call', event.text, text, is_current=current)
 
         assert await followup() == 'It means a software release.'
         assert answer.call_args.args == (question, history)
         assert answer.call_args.args[1] is not history
         assert answer.call_args.kwargs['parent_agent'] is agent
-        assert classify.call_args.kwargs['main_runtime']['model'] == 'model'
         adapter.handle_message.assert_awaited_once()
         assert agent.steer.call_count == 1
-        for label in ('tools', 'ambiguous', 'correction\n/tools'):
-            classify.return_value = label
-            assert '?' in await followup('Can you check that?')
         assert await followup('/stop') is None
+        assert 'say the full change' in await followup('Yes, please.')
+        assert '?' in await followup('By the way.')
+        assert await followup('By the way, /stop') is None
         assert answer.call_count == agent.steer.call_count == 1
-        classify.return_value = 'correction'
-        assert 'passed the correction' in await followup('Make the Discord answer more concise.')
-        assert 'Make the Discord answer more concise.' in agent.steer.call_args.args[0]
+        correction_with_filler = 'Make the Discord answer more concise, by the way.'
+        assert 'passed that' in await followup(correction_with_filler)
+        assert correction_with_filler in agent.steer.call_args.args[0]
         assert await followup(current=lambda: False) is None
         adapter._voice_text_channels[111] = 999
         assert await followup() is None
         adapter._voice_text_channels[111] = 123
-        classify.side_effect = lambda **_: (setattr(adapter.voice_call_generation, 'return_value', 'new-call') or 'aside')
-        assert await followup() is None
         assert answer.call_count == 1
-        adapter.voice_call_generation.return_value = 'one-call'
-        classify.side_effect = None
-        classify.return_value = 'aside'
+        answer.return_value = ''
+        assert 'without tools' in await followup(f'By the way {question}')
+        assert agent.steer.call_count == 2
         answer.return_value = 'See https://example.invalid/invite?token=synthetic-secret'
         assert 'synthetic-secret' not in await followup()
         answer.side_effect = lambda *a, **k: (setattr(adapter.voice_call_generation, 'return_value', 'new-call') or 'Stale')
         assert await followup() is None
+        classify.assert_not_called()
         adapter.voice_call_generation.return_value = 'one-call'
         for change in ({'voice_consult': False}, {'allow_gateway_control': True},
                        {'_voice_call_generation': 'old-call'}, {'text': 'A different request'}):

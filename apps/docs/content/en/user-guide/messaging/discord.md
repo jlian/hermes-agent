@@ -887,6 +887,14 @@ icon and display name by default; the assistant has no label. A private diagnost
 saved on the gateway host. The bridge warns and hangs up after two minutes without caller
 activity, with no fixed client-side call duration or automatic rejoin.
 
+GPT-Live handles conversational interruptions, speaking style, and ordinary clarifications.
+The Discord bridge plays the provider's audio in order; microphone activity alone doesn't
+pause the mixer or cancel backend work. If GPT-Live hands off
+an ordinary follow-up during a running voice task, the follow-up steers that task rather
+than queuing a new one. Start a side question with “by the way” to keep it separate:
+if GPT-Live hands it off, Hermes uses the same tool-free context snapshot as `/btw`
+without changing the original task. This is not a way to run a second tool-backed task.
+
 ### Voice Channel Audio Effects (ambient + verbal acks)
 
 When the bot is in a voice channel, you can give it a more conversational feel: a short verbal acknowledgement ("let me look into that") before it starts working, and a subtle ambient "thinking" bed that plays underneath while tools run — the speech ducks the ambient down and swells it back when finished, similar to Grok voice mode.

@@ -51,6 +51,8 @@ async def test_gateway_join_replays_voice(monkeypatch, tmp_path, scenario):
     encoder = discord.opus.Encoder()
     sent = []
     posted = []
+    caption_messages = {}
+    caption_attempts = []
     edited = []
     cards = []
     mic = []
@@ -78,9 +80,13 @@ async def test_gateway_join_replays_voice(monkeypatch, tmp_path, scenario):
             cards.append(kwargs)
             return SimpleNamespace(id=2000 + len(cards), edit=edit_card)
         assert kwargs['silent'] and not kwargs['allowed_mentions'].everyone
+        nonce = kwargs.get('nonce')
+        if nonce:
+            caption_attempts.append(nonce)
+            if nonce in caption_messages:
+                caption.set()
+                return caption_messages[nonce]
         posted.append(text)
-        if text.startswith(('🎙️ ', '*')):
-            caption.set()
         index = len(posted) - 1
 
         async def edit(*, content, allowed_mentions):
@@ -88,7 +94,14 @@ async def test_gateway_join_replays_voice(monkeypatch, tmp_path, scenario):
             posted[index] = content
             edited.append(index)
 
-        return SimpleNamespace(id=1001 + index, edit=edit)
+        message = SimpleNamespace(id=1001 + index, content=text, edit=edit)
+        if text.startswith(('🎙️ ', '*')):
+            assert nonce
+            caption_messages[nonce] = message
+            if scenario == 'captions' and len(caption_attempts) == 1:
+                raise TimeoutError('synthetic lost Discord response after accepting caption')
+            caption.set()
+        return message
 
     async def history(**kwargs):
         for item in ():
@@ -249,7 +262,8 @@ async def test_gateway_join_replays_voice(monkeypatch, tmp_path, scenario):
             await asyncio.wait_for(received_mic.wait(), 2)
             await words(ws, 'output', 0, '.')  # No existing caption to punctuate.
             await words(ws, 'input', 50, 'Say the')
-            await asyncio.wait_for(caption.wait(), .75)
+            await asyncio.wait_for(caption.wait(), 3)
+            assert len(caption_attempts) == 2 and caption_attempts[0] == caption_attempts[1]
             await words(ws, 'output', 1000, 'Hello world')
             await audio(ws, say + bytes(19200))  # Close the final partial Discord frame, as Azure's silence does.
             try:
@@ -266,15 +280,14 @@ async def test_gateway_join_replays_voice(monkeypatch, tmp_path, scenario):
             assert posted == ['🎙️ Replay Caller: *Say the marker.*', '*Hello world.*']
 
             listening.clear()
-            await audio(ws, say * 3)
+            await audio(ws, say * 2)
             await asyncio.wait_for(listening.wait(), 2)
             old = vc.replay_mixer._exclusive_fence
             await speak_input()
+            assert old.current(), 'untranscribed mic energy cut Discord speech'
             await words(ws, 'input', 2649, 'Stop talking.')  # Exactly 900 ms after the caller's prior end.
-            await wait_for(lambda: not old.current())
-            for _ in range(5):
-                assert not vc.replay_mixer.read().strip(b'\0'), 'old audio did not stop'
-                await asyncio.sleep(.02)
+            await wait_for(lambda: any('Stop talking.' in item for item in posted))
+            assert old.current(), 'a provider transcript must not revoke the Discord packet fence'
 
             await asyncio.wait_for(left.wait(), 7)
             assert provider_closed.is_set() and not adapter._voice_clients and not listeners
@@ -288,7 +301,7 @@ async def test_gateway_join_replays_voice(monkeypatch, tmp_path, scenario):
             delivery = [e['type'] for e in saved['events'] if e['type'] in {
                 'transcript_posted', 'playback_cut', 'idle_warning_posted', 'idle_timeout', 'idle_disconnect_posted',
             }]
-            assert delivery.count('transcript_posted') == 3 and delivery.count('playback_cut') == 1
+            assert delivery.count('transcript_posted') == 3 and 'playback_cut' not in delivery
             assert delivery[-3:] == ['idle_warning_posted', 'idle_timeout', 'idle_disconnect_posted']
         finally:
             playback.cancel()

@@ -1,13 +1,19 @@
 """Quiet provider captions in the bound Discord thread."""
 
+import asyncio
+import logging
 import re
 from collections import deque
 from dataclasses import dataclass
+from uuid import uuid4
+
+from aiohttp import ClientError
 
 CAPTION_PREFIX = '[Voice] '
 CAPTION_MIC = '🎙️'
 CAPTION_GAP_MS = 900
 CAPTION_EMOJI = re.compile(r'<a?:[a-zA-Z0-9_]{2,32}:[0-9]{17,20}>')
+log = logging.getLogger(__name__)
 
 
 def is_caption_message(message):
@@ -29,6 +35,10 @@ class _Caption:
     message: object = None
     shown: str = ''
     sealed: bool = False
+    dropped: bool = False
+    nonce: str | None = None
+    nonce_at: float = 0
+    failures: int = 0
 
 
 class LiveCaptions:
@@ -45,6 +55,7 @@ class LiveCaptions:
         self.interval = max(.2, config.edit_interval)
         self.threshold = max(1, config.buffer_threshold)
         self.last = float('-inf')
+        self.retry_at = float('-inf')
         self.backing_off = self.disabled = False
 
     def append(self, side, start_ms, end_ms, delta):
@@ -61,6 +72,8 @@ class LiveCaptions:
             return  # Orphan punctuation or whitespace cannot open a post.
         elif not new_phrase:
             segment.end_ms = max(end_ms, segment.end_ms)
+        if segment.dropped:
+            return
         # A late punctuation delta belongs to the old phrase and does not bridge the gap.
         segment.raw += delta
         if len(self.pending) > 64 or len(segment.raw) > 65_536:
@@ -72,7 +85,7 @@ class LiveCaptions:
         from gateway.stream_edit import edit_due
 
         elapsed = now - self.last
-        if self.disabled or (self.backing_off and elapsed < self.interval):
+        if self.disabled or now < self.retry_at or (self.backing_off and elapsed < self.interval):
             return None
         for caption in self.pending:
             size = len(caption.raw) - caption.seen
@@ -85,6 +98,12 @@ class LiveCaptions:
     def ready(self, now):
         return self._next(now) is not None
 
+    def _drop(self, caption):
+        if not self.disabled:
+            self.pending.remove(caption)
+        caption.dropped = True
+        caption.raw = ''
+
     async def flush(self, now):
         import discord
         from agent.redact import redact_for_egress
@@ -96,8 +115,10 @@ class LiveCaptions:
         if head is None:
             return
         raw, sealed = head.raw, head.sealed
+        editing = False
         try:
-            channel = await _bound_channel(self.client, self.guild_id, self.text_id, self.is_current)
+            channel = await asyncio.wait_for(
+                _bound_channel(self.client, self.guild_id, self.text_id, self.is_current), 3)
             if channel is None:
                 self.disabled = True
                 return
@@ -126,15 +147,31 @@ class LiveCaptions:
                     self.disabled = True
                     return
                 if head.message is None:
-                    head.message = await _send_quiet(channel, content)
+                    # discord.py sets enforce_nonce for an explicit nonce. Only retry within
+                    # a short window, well inside Discord's recent-nonce deduplication window.
+                    if head.nonce is None:
+                        head.nonce, head.nonce_at = uuid4().hex[:24], now
+                    elif now - head.nonce_at >= 30:
+                        self._drop(head)
+                        return
+                    head.message = await asyncio.wait_for(_send_quiet(channel, content, nonce=head.nonce), 3)
+                    head.shown = getattr(head.message, 'content', content)
                     self.on_post(head.message)
-                elif head.shown != content:
-                    await head.message.edit(content=content, allowed_mentions=discord.AllowedMentions.none())
+                if head.shown != content:
+                    if self.disabled or _bound_caller(channel, self.owner_id, self.is_current) is None:
+                        self.disabled = True
+                        return
+                    editing = True
+                    await asyncio.wait_for(
+                        head.message.edit(content=content, allowed_mentions=discord.AllowedMentions.none()), 3)
+                    editing = False
                 head.shown = content
+                head.failures = 0
                 tail = tail[len(chunk):]
                 if any(char.isalnum() for char in tail):
                     head.offset += len(chunk)
                     head.message = None
+                    head.nonce = None
                 else:
                     break
             head.seen = len(raw)
@@ -143,11 +180,23 @@ class LiveCaptions:
                 if not sealed:
                     self.pending.append(head)
             self.last, self.backing_off = now, False
-        except (discord.HTTPException, discord.RateLimited) as exc:
-            if getattr(exc, 'status', None) != 429 and not isinstance(exc, discord.RateLimited):
+        except (discord.HTTPException, discord.RateLimited, TimeoutError, OSError, ClientError) as exc:
+            status = getattr(exc, 'status', None)
+            if status == 429 or isinstance(exc, discord.RateLimited):
+                self.interval = edit_backoff(self.interval, getattr(exc, 'retry_after', None))
+                self.last, self.backing_off = now, True
+            elif editing and status == 404:
+                self._drop(head)  # Do not recreate a caption deleted from Discord.
+            elif (status is not None and 500 <= status < 600) or (
+                    status is None and isinstance(exc, (TimeoutError, OSError, ClientError))):
+                head.failures += 1
+                self.retry_at = now + min(4, 2 ** (head.failures - 1))
+                log.warning('Discord voice caption delivery delayed (%s; attempt %d)', status or type(exc).__name__,
+                            head.failures)
+                if head.failures >= 3:
+                    self._drop(head)
+            else:
                 raise
-            self.interval = edit_backoff(self.interval, getattr(exc, 'retry_after', None))
-            self.last, self.backing_off = now, True
 
 
 async def send_bound_voice_text(client, guild_id, text_id, owner_id, content, *, is_current=None):
@@ -188,8 +237,8 @@ def _bound_caller(channel, owner_id, is_current):
     return caller
 
 
-async def _send_quiet(channel, content):
+async def _send_quiet(channel, content, **kwargs):
     import discord
 
     return await channel.send(content, silent=True, suppress_embeds=True,
-                              allowed_mentions=discord.AllowedMentions.none())
+                              allowed_mentions=discord.AllowedMentions.none(), **kwargs)
