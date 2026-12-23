@@ -24,8 +24,8 @@ ACTIVITY_RUN_MS = 60
 
 
 def next_mic_tick(tick: float, now: float) -> float:
-    # Keep the sample clock through ordinary jitter. After a stall, catch up
-    # only a few frames at once, not the entire elapsed wall time.
+    # Keep the sample clock through ordinary jitter. After a stall, silence
+    # fill catches up only a few frames at once, not the entire elapsed time.
     return max(tick + .02, now - .06)
 
 
@@ -112,8 +112,8 @@ class MicPump:
         while self._running():
             now = loop.time()
             self.bridge._refresh_grants()
-            if self._quiet_since is None and self.backlog_bytes() > MAX_PENDING_BYTES:
-                raise MicOverrun
+            if self._quiet_since is None and (backlog := self.backlog_bytes()) > MAX_PENDING_BYTES:
+                raise MicOverrun(f'backlog_ms={backlog // 48} late_ms={round((now - tick) * 1000)}')
             self._collect(now)
             if self._quiet_since is not None and now - self._quiet_since >= QUIET_GAP_SECONDS:
                 self._quiet_since = None
@@ -129,7 +129,9 @@ class MicPump:
                 elif self._blank_until_onset:
                     payload = b''  # Quiet noise must not look like a fresh utterance.
             await self.send(audio_append(payload.ljust(FRAME_BYTES, b'\x00')))
-            tick = next_mic_tick(tick, loop.time())
+            # Captured speech keeps its sample clock after an event-loop stall, so
+            # it is sent back to back instead of piling up until it overruns.
+            tick = tick + .02 if self._pending else next_mic_tick(tick, loop.time())
             await asyncio.sleep(max(0, tick - loop.time()))
 
     def _collect(self, now: float) -> None:

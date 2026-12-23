@@ -145,7 +145,8 @@ class ProviderSession:
             await self.handoffs.cancel()
             await _cancel(self.idle_warning)
             if self.playout.peak_bytes:
-                self.trace('playout_peak', queued_ms=round(self.playout.peak_bytes * 1000 / 192_000))
+                self.trace('playout_peak', queued_ms=round(self.playout.peak_bytes * 1000 / 192_000),
+                           dropped_silence_ms=round(self.playout.dropped_silence_bytes * 1000 / 192_000))
 
     def _classify(self, exc: BaseException) -> Outcome:
         if self.bridge.stop_requested.is_set():
@@ -223,7 +224,7 @@ class ProviderSession:
             return Outcome.STOPPED
         exc = task.exception()
         if isinstance(exc, MicOverrun):
-            self.trace('input_overrun')
+            self.trace('input_overrun', detail=str(exc))
             return Outcome.MIC_OVERRUN
         if exc is not None:
             raise exc

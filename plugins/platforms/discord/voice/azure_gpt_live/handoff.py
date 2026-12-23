@@ -17,7 +17,9 @@ from ..foundry_reply import ReplySpeechStream
 from .wire import DelegationCreated, commentary_frames
 
 log = logging.getLogger(__name__)
-INCOMPLETE = 'I didn’t get a complete request. Could you say that again?'
+UNBOUND = ('No new caller words reached the backend for this handoff; nothing was started. If the caller '
+           'already asked for this, that request is being handled. Otherwise ask them to say the '
+           'request in their own words.')
 SLASH_IN_VOICE = 'Slash commands are only available in text.'
 CARD_FRESH_SPEECH_SECONDS = 4.0
 
@@ -75,7 +77,11 @@ class Handoffs:
         bound = session.ledger.bind(event.delegation_id, event.offset_ms, parent_at_event=parent_at_event)
         session.trace('delegation_bound', delegation_id=event.delegation_id, matched=bool(bound.text))
         if not bound.text:
-            await self.speak(bound.delegation_id, INCOMPLETE)
+            # Quiet context: GPT-Live repeats handoffs for words it already handed
+            # off, and speaking a retry over that was the bridge talking for it.
+            await session.send('session.thinking.append', event_id=session.next_event_id('unbound'),
+                               delegation_id=bound.delegation_id, content=UNBOUND)
+            session.trace('thinking_sent', delegation_id=bound.delegation_id, content=UNBOUND)
             return
         pending = bridge.pending_turn
         if bound.parent is not pending:

@@ -289,17 +289,56 @@ def test_playout_stalled_past_the_bound_fails_without_dropping_speech():
     assert playout.queued_ms == module.MAX_QUEUED_SECONDS * 1000
 
 
-def test_playout_keeps_provider_pauses_behind_a_backlog():
+def test_playout_drops_provider_silence_behind_a_backlog_but_never_speech():
     from plugins.platforms.discord.voice.azure_gpt_live.playout import Playout
 
     mixer = VoiceMixer()
     playout = Playout(mixer)
     assert playout.reserve(lambda: True)
+    assert not playout.accept(bytes(4800))  # Silence on an empty queue still plays.
     assert playout.accept(_tone(2000, 600))
-    assert not playout.accept(bytes(4800))
+    for _ in range(50):  # GPT-Live streams silence between turns, ahead of the wall clock.
+        assert not playout.accept(bytes(4800))
     assert playout.accept(_tone(2500, 100))
     assert playout.queued_ms == 800
-    assert _played_levels(mixer, 40, {2000, 2500}) == [2000, 2500]
+    assert _played_levels(mixer, 45, {2000, 2500}) == [2000, 2500]
+
+
+@pytest.mark.asyncio
+async def test_mic_pump_sends_caller_speech_through_event_loop_stalls():
+    from plugins.platforms.discord.voice.azure_gpt_live.mic import MicPump
+    from plugins.platforms.discord.voice.receiver import ChainedPCM
+
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    delivered = 0
+    voiced = _tone(2000, 20) * 4  # 20 ms of Discord 48 kHz stereo PCM.
+
+    def poll():
+        nonlocal delivered
+        due = int((loop.time() - started) / .02)
+        frames = [ChainedPCM(1, 7, 0, voiced, None) for _ in range(due - delivered)]
+        delivered = due
+        return 1, 1, frames
+
+    receiver = SimpleNamespace(poll_chained_pcm=poll, chained_backlog_bytes=lambda _owner: 0,
+                               stream_is_current=lambda *_: True)
+    bridge = SimpleNamespace(receiver=receiver, owner=7, capture_generation=1, _refresh_grants=lambda: None,
+                             _current=lambda *_: True, _speaker_allowed=lambda _owner: True)
+    sent = 0
+    next_stall = started + .3
+
+    async def send(_message):
+        nonlocal sent, next_stall
+        sent += 1
+        if loop.time() >= next_stall:
+            time.sleep(.3)  # A blocked event loop while the caller keeps talking.
+            next_stall = loop.time() + .3
+
+    pump = MicPump(bridge, send, recovering=False, on_activity=lambda _now: None, on_quiet_gap=lambda: None,
+                   on_fresh_input=lambda: None, running=lambda: loop.time() - started < 3.0)
+    await pump.run()
+    assert pump.backlog_bytes() < 48_000 // 2
 
 
 def test_playout_from_a_closed_session_never_reaches_the_next_one():
