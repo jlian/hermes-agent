@@ -19,7 +19,7 @@ from websockets.exceptions import ConnectionClosed
 
 from . import idle
 from .binding import TranscriptLedger
-from .config import INSTRUCTIONS, RECOVERY_INSTRUCTIONS
+from .config import GREETING, INSTRUCTIONS, RECOVERY_INSTRUCTIONS
 from .handoff import Handoffs
 from .idle import IdleAction, VoiceIdleTimer
 from .mic import MicPump
@@ -186,7 +186,8 @@ class ProviderSession:
             'model': bridge.deployment,
             'instructions': INSTRUCTIONS + (RECOVERY_INSTRUCTIONS if self.recovering else ''),
             'audio': {'output': {'voice': voice or 'marin'}}, 'delegation': {'type': 'client'},
-            **({'input': history} if history else {}),
+            # A reconnect carries on and a standby wake answers the caller, so only a join greets.
+            'input': history if self.recovering or self.woke else [*history, GREETING],
         })
         self.trace('history_seeded', message_count=len(history))
         self.captions = await self.bridge.open_captions(self.trace)

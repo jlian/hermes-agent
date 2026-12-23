@@ -41,6 +41,11 @@ RECOVERY_INSTRUCTIONS = (
     'mid-sentence and some of their audio may be missing. Carry on from the conversation naturally; '
     'do not greet them again.'
 )
+# Startup greeting per the GPT-Live docs: a developer message in session.input. It also tells the
+# model that the seeded thread text is not the live call, so it doesn't answer a stale "bye".
+GREETING = {'type': 'message', 'role': 'developer', 'content': [{'type': 'input_text', 'text': (
+    'The caller just joined this voice call. Any messages above are earlier text from this thread. '
+    'Greet them now in English with one short, casual line, then pause and listen.')}]}
 KEY = 'AZURE_GPT_LIVE_API_KEY'
 
 

@@ -121,7 +121,7 @@ async def test_provider_recovery_keeps_discord_call(capture, monkeypatch, tmp_pa
         assert len(sessions) < 2
         number = len(sessions)
         sessions.append(ws)
-        starts.append(start['session']['instructions'])
+        starts.append(start['session'])
         await ws.send(json.dumps({'type': 'session.started'}))
         if number == 1 and len(close_codes) == 2:
             await ws.close(code=close_codes[1])
@@ -188,7 +188,8 @@ async def test_provider_recovery_keeps_discord_call(capture, monkeypatch, tmp_pa
             push([(b'\x00\x20' * 48 + b'\x00\xe0' * 48) * 20] * 2)
             await asyncio.wait_for(reply.wait(), 3)
             assert requests == ['Fresh request']
-            assert 'reconnected' in starts[1] and 'reconnected' not in starts[0]
+            assert 'reconnected' in starts[1]['instructions'] and 'reconnected' not in starts[0]['instructions']
+            assert [m['role'] for m in starts[0]['input']] == ['developer'] and not starts[1]['input']
             assert not notices and not any('repeat' in text.casefold() for text in spoken)
         finally:
             await bridge.close()
@@ -998,7 +999,8 @@ async def test_foundry_discord_audio(capture, monkeypatch, live, tmp_path):
         assert session['model'] == deployment
         assert session['audio']['output']['voice'] == 'ripple'
         assert session['delegation'] == {'type': 'client'}
-        assert session['input'] == adapter._foundry_seed_history.return_value
+        assert session['input'][:-1] == adapter._foundry_seed_history.return_value
+        assert session['input'][-1]['role'] == 'developer' and 'Greet' in session['input'][-1]['content'][0]['text']
         instructions = session['instructions']
         for heading in ('Backchannel policy:', 'Interruption policy:', 'Delegation policy:',
                         'Backend tools:', 'Delegate to the backend when:', 'Do not delegate when:'):

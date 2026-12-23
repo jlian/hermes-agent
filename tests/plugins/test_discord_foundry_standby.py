@@ -96,14 +96,18 @@ async def standby_call(capture, monkeypatch, tmp_path, *, initially_muted=True):
 
 
 def seed_text(start):
-    return [item['content'][0]['text'] for item in start['session']['input']]
+    return [item['content'][0]['text'] for item in start['session']['input'] if item['role'] != 'developer']
+
+
+def greets(start):
+    return [item['role'] for item in start['session']['input']][-1:] == ['developer']
 
 
 @pytest.mark.asyncio
 async def test_standby_closes_provider_and_unmute_reseeds_same_call(capture, monkeypatch, tmp_path):
     async with standby_call(capture, monkeypatch, tmp_path) as call, asyncio.timeout(3):
         first, start = await call.sessions.get()
-        assert seed_text(start) == ['Original bound-thread message.']
+        assert seed_text(start) == ['Original bound-thread message.'] and greets(start)
         generation = call.adapter.voice_call_generation(7)
         assert await call.closed.get() is first
         await first.wait_closed()
@@ -112,6 +116,7 @@ async def test_standby_closes_provider_and_unmute_reseeds_same_call(capture, mon
         second, start = await call.sessions.get()
         assert second is not first
         assert seed_text(start) == ['New bound-thread message while asleep.']
+        assert not greets(start), 'a standby wake answers the caller instead of greeting'
         assert call.adapter._voice_clients[7] is call.vc
         assert call.adapter.voice_call_generation(7) == generation
         assert not call.bridge.ended
