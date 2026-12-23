@@ -245,6 +245,81 @@ def test_foundry_mic_pacer_recovers_from_small_delays_without_unbounded_catchup(
     assert azure_gpt_live.next_mic_tick(start, 11) == pytest.approx(10.94)
 
 
+def _tone(level: int, ms: int) -> bytes:
+    """24 kHz mono PCM: a square wave whose amplitude labels the chunk."""
+    return (level.to_bytes(2, 'little', signed=True) * 12 + (-level).to_bytes(2, 'little', signed=True) * 12) * ms
+
+
+def _played_levels(mixer, frames, labels):
+    """The labelled chunks Discord would send, in order; fade-in frames are unlabelled."""
+    import numpy as np
+
+    levels = []
+    for _ in range(frames):
+        peak = int(np.abs(np.frombuffer(bytes(mixer.read()), dtype='<i2')).max())
+        if peak in labels and (not levels or levels[-1] != peak):
+            levels.append(peak)
+    return levels
+
+
+def test_playout_keeps_a_normal_burst_whole_and_in_order():
+    from plugins.platforms.discord.voice.azure_gpt_live.playout import Playout
+
+    mixer = VoiceMixer()
+    playout = Playout(mixer)
+    assert playout.reserve(lambda: True)
+    # A provider burst well past real time while Discord reads nothing.
+    levels = [1000 + 100 * index for index in range(30)]
+    for level in levels:
+        accepted = playout.accept(_tone(level, 100))
+        assert not accepted.dropped_backlog_ms and not accepted.dropped_silence_ms
+    assert playout.queued_ms == 3000 and playout.draining
+    assert _played_levels(mixer, 150, levels) == levels
+
+
+def test_playout_overflow_drops_only_the_stale_backlog_and_keeps_speaking():
+    from plugins.platforms.discord.voice.azure_gpt_live import playout as module
+
+    mixer = VoiceMixer()
+    playout = module.Playout(mixer)
+    assert playout.reserve(lambda: True)
+    for _ in range(int(module.MAX_QUEUED_SECONDS * 10)):
+        assert not playout.accept(_tone(2000, 100)).dropped_backlog_ms
+    fresh = playout.accept(_tone(3000, 100))
+    assert fresh.dropped_backlog_ms == module.MAX_QUEUED_SECONDS * 1000
+    assert fresh.queued_ms == 100
+    assert _played_levels(mixer, 10, {2000, 3000}) == [3000]
+
+
+def test_playout_compacts_only_silence_behind_a_backlog():
+    from plugins.platforms.discord.voice.azure_gpt_live import playout as module
+
+    mixer = VoiceMixer()
+    playout = module.Playout(mixer)
+    assert playout.reserve(lambda: True)
+    assert playout.accept(bytes(4800)).queued_ms == 100  # A short pause plays as-is.
+    playout.accept(_tone(2000, 600))
+    dropped = playout.accept(bytes(4800))
+    assert dropped.dropped_silence_ms == 100 and dropped.queued_ms == 700
+    assert playout.accept(_tone(2500, 100)).queued_ms == 800  # Speech is never compacted.
+    assert _played_levels(mixer, 40, {2000, 2500}) == [2000, 2500]
+
+
+def test_playout_from_a_closed_session_never_reaches_the_next_one():
+    from plugins.platforms.discord.voice.azure_gpt_live.playout import Playout
+
+    mixer = VoiceMixer()
+    old = Playout(mixer)
+    assert old.reserve(lambda: True)
+    old.accept(_tone(2000, 500))
+    old.stop()
+    old.accept(_tone(2100, 100))  # A late provider delta after close.
+    new = Playout(mixer)
+    assert new.reserve(lambda: True)
+    new.accept(_tone(3000, 100))
+    assert _played_levels(mixer, 20, {2000, 2100, 3000}) == [3000]
+
+
 @pytest.mark.asyncio
 async def test_transcript_post_uses_exact_channel_and_suppresses_notifications():
     from unittest.mock import AsyncMock
@@ -484,12 +559,11 @@ async def test_foundry_discord_audio(capture, monkeypatch, live, tmp_path):
     if progress:
         live = False
         # A real delegation must survive past the ordinary idle deadline.
-        monkeypatch.setattr(azure_gpt_live, 'IDLE_SECONDS', 2.0)
-        monkeypatch.setattr(azure_gpt_live, 'IDLE_WARNING_SECONDS', 0.5)
-        monkeypatch.setattr(azure_gpt_live, 'FIRST_PROGRESS_SECONDS', 2.5, raising=False)
+        monkeypatch.setattr(azure_gpt_live.idle, 'IDLE_SECONDS', 2.0)
+        monkeypatch.setattr(azure_gpt_live.idle, 'IDLE_WARNING_SECONDS', 0.5)
     if limited:
-        monkeypatch.setattr(azure_gpt_live, 'IDLE_SECONDS', 3.5, raising=False)
-        monkeypatch.setattr(azure_gpt_live, 'IDLE_WARNING_SECONDS', 1.0, raising=False)
+        monkeypatch.setattr(azure_gpt_live.idle, 'IDLE_SECONDS', 3.5)
+        monkeypatch.setattr(azure_gpt_live.idle, 'IDLE_WARNING_SECONDS', 1.0)
     if steering or side_question or replacing or slash_followup or limited or barge or aside or style or card or streaming or normal_text or late_delegation:
         live = False
     path = os.environ.get('FOUNDRY_LIVE_SMOKE_ENV')
@@ -541,7 +615,7 @@ async def test_foundry_discord_audio(capture, monkeypatch, live, tmp_path):
     if flat_mixer:
         # The gateway loads the adapter as a plugin; it prefers flat sibling
         # imports, while the Azure bridge is imported from the bundled package.
-        monkeypatch.syspath_prepend(str(Path(azure_gpt_live.__file__).resolve().parents[1]))
+        monkeypatch.syspath_prepend(str(Path(azure_gpt_live.__file__).resolve().parents[2]))
         import voice_mixer as plugin_mixer
 
         mixer = plugin_mixer.VoiceMixer()

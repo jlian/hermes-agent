@@ -25,11 +25,11 @@ from tests.gateway.test_voice_command import _make_runner
 @pytest.mark.asyncio
 @pytest.mark.parametrize('scenario', ['captions', 'delegated-captions', 'approval', 'denial', 'clarification'])
 async def test_gateway_join_replays_voice(monkeypatch, tmp_path, scenario):
-    monkeypatch.syspath_prepend(str(Path(azure_gpt_live.__file__).resolve().parents[1]))
+    monkeypatch.syspath_prepend(str(Path(azure_gpt_live.__file__).resolve().parents[2]))
     vm = _voice_mixer_module()
     assert vm.__name__ == 'voice_mixer', 'replay must use the installed plugin import style'
-    monkeypatch.setattr(azure_gpt_live, 'IDLE_SECONDS', 5 if scenario == 'captions' else 30)
-    monkeypatch.setattr(azure_gpt_live, 'IDLE_WARNING_SECONDS', 1)
+    monkeypatch.setattr(azure_gpt_live.idle, 'IDLE_SECONDS', 5 if scenario == 'captions' else 30)
+    monkeypatch.setattr(azure_gpt_live.idle, 'IDLE_WARNING_SECONDS', 1)
     monkeypatch.setattr(azure_gpt_live, 'load_key', lambda: 'synthetic')
     monkeypatch.setattr('hermes_constants.get_hermes_home', lambda: tmp_path)
     if not discord.opus.is_loaded():
@@ -58,6 +58,8 @@ async def test_gateway_join_replays_voice(monkeypatch, tmp_path, scenario):
     mic = []
     commentary = []
     listening = asyncio.Event()
+    mixer_ready_to_read = asyncio.Event()
+    mixer_ready_to_read.set()
     left = asyncio.Event()
     caption = asyncio.Event()
     provider_closed = asyncio.Event()
@@ -158,6 +160,7 @@ async def test_gateway_join_replays_voice(monkeypatch, tmp_path, scenario):
 
     async def play(vc):
         while connected.ongoing:
+            await mixer_ready_to_read.wait()
             frame = vc.replay_mixer.read()
             if isinstance(frame, vm.FencedPCM):
                 await vc._send_fenced(frame, time.monotonic() + 0.25)
@@ -264,21 +267,27 @@ async def test_gateway_join_replays_voice(monkeypatch, tmp_path, scenario):
             await words(ws, 'input', 50, 'Say the')
             await asyncio.wait_for(caption.wait(), 3)
             assert len(caption_attempts) == 2 and caption_attempts[0] == caption_attempts[1]
+            mixer_ready_to_read.clear()
+            # A bounded provider burst can fill the old 2s playback queue. It
+            # must not conceal the transcript behind it while Discord is paused.
+            await audio(ws, bytes(48_000 * 11 // 5))
             await words(ws, 'output', 1000, 'Hello world')
-            await audio(ws, say + bytes(19200))  # Close the final partial Discord frame, as Azure's silence does.
             try:
-                await asyncio.wait_for(caption.wait(), 4)
+                await wait_for(lambda: '*Hello world*' in posted)
             except TimeoutError:
                 if playback.done():
                     await playback
                 pytest.fail(f'No caption after {len(sent)} packet handoffs; posts={posted!r}')
-            await wait_for(lambda: len(posted) >= 2)
+            finally:
+                mixer_ready_to_read.set()
+            await audio(ws, say + bytes(19200))  # Close the final partial Discord frame, as Azure's silence does.
             assert posted == ['🎙️ Replay Caller: *Say the*', '*Hello world*']
             await words(ws, 'input', 1349, ' marker.')  # 899 ms after caller's previous end.
             await words(ws, 'output', 1200, '.')  # Overlaps the first output fragment.
             await wait_for(lambda: sorted(edited) == [0, 1])
             assert posted == ['🎙️ Replay Caller: *Say the marker.*', '*Hello world.*']
 
+            await asyncio.wait_for(listening.wait(), 4)
             listening.clear()
             await audio(ws, say * 2)
             await asyncio.wait_for(listening.wait(), 2)
@@ -392,7 +401,7 @@ async def _replay_native_card(monkeypatch, scenario, runner, adapter, bridge, ca
         await utterance(index, phrase, **kwargs)
         assert await asyncio.wait_for(parsed.get(), 3) == phrase
 
-    monkeypatch.setattr(azure_gpt_live, 'delegation_request', observe_parse)
+    monkeypatch.setattr(azure_gpt_live.binding, 'delegation_request', observe_parse)
     monkeypatch.setattr(adapter, 'handle_message', inert_turn)
     try:
         await delegate(1, request)

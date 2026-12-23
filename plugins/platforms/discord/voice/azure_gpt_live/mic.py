@@ -1,0 +1,154 @@
+"""Paced caller audio from Discord capture to the provider.
+
+One 20 ms frame per tick, on the provider's sample clock. Discord sends no
+packets while the caller is quiet, so the pump fills those ticks with silence:
+GPT-Live needs time to pass on its input timeline to take turns.
+
+The pump does not interpret speech. Local energy only feeds call inactivity,
+fresh-speech checks for native cards, and recovery after a damaged request.
+"""
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+
+from plugins.platforms.discord.voice_mixer import _require_numpy
+
+from .wire import FRAME_BYTES, audio_append
+
+MAX_PENDING_BYTES = 48_000  # 1 s of 24 kHz PCM16 mono, including the receiver's unread backlog.
+QUIET_GAP_SECONDS = 0.35
+VOICED_STD = 400
+ACTIVITY_RUN_MS = 60
+
+
+def next_mic_tick(tick: float, now: float) -> float:
+    # Keep the sample clock through ordinary jitter. After a stall, catch up
+    # only a few frames at once, not the entire elapsed wall time.
+    return max(tick + .02, now - .06)
+
+
+def to_foundry(pcm: bytes) -> bytes:
+    """Two 48 kHz stereo samples become one 24 kHz mono sample."""
+    np = _require_numpy()
+    return np.frombuffer(pcm, dtype='<i2').reshape(-1, 4).mean(axis=1).astype('<i2').tobytes()
+
+
+def voiced_windows(pcm: bytes) -> list[bool]:
+    """Per 20 ms window, centered so a DC offset is not treated as speech."""
+    np = _require_numpy()
+    samples = np.frombuffer(pcm, dtype='<i2').astype(np.float32)
+    return [bool(samples[i:i + FRAME_BYTES // 2].std() >= VOICED_STD)
+            for i in range(0, len(samples) - FRAME_BYTES // 2 + 1, FRAME_BYTES // 2)]
+
+
+class MicOverrun(Exception):
+    """Caller audio fell more than the bound behind; the request is damaged."""
+
+
+@dataclass
+class CallerActivity:
+    """Recent authorized caller voice, measured locally."""
+
+    speech_started: float = float('-inf')
+    last_voiced: float = float('-inf')
+    _run_ms: int = 0
+
+    def observe(self, pcm: bytes, now: float) -> bool:
+        """True when this audio extends a voiced run long enough to count as activity."""
+        active = False
+        for voiced in voiced_windows(pcm):
+            if not voiced:
+                self._run_ms = 0
+                continue
+            if now - self.last_voiced > .10:
+                self._run_ms = 0
+            if not self._run_ms:
+                self.speech_started = now
+            self.last_voiced = now
+            self._run_ms += 20
+            active = active or self._run_ms >= ACTIVITY_RUN_MS
+        return active
+
+
+class MicPump:
+    """Send the owner's authorized capture, one frame per tick, until stopped."""
+
+    def __init__(self, bridge, send: Callable[[str], Awaitable[None]], *, recovering: bool,
+                 on_activity: Callable[[float], None], on_quiet_gap: Callable[[], None],
+                 on_fresh_input: Callable[[], None], running: Callable[[], bool]):
+        self.bridge = bridge
+        self.receiver = bridge.receiver
+        self.send = send
+        self.activity = CallerActivity()
+        self._on_activity = on_activity
+        self._on_quiet_gap = on_quiet_gap
+        self._on_fresh_input = on_fresh_input
+        self._running = running
+        self._pending = bytearray()
+        self._capture = None
+        # After a damaged request: discard until a real quiet gap, then admit
+        # only silence until a fresh voiced onset.
+        self._quiet_since: float | None = None
+        self._awaiting_onset = recovering
+        self.recovering = recovering
+
+    def backlog_bytes(self) -> int:
+        return len(self._pending) + self.receiver.chained_backlog_bytes(self.bridge.owner) // 4
+
+    async def run(self) -> None:
+        loop = asyncio.get_running_loop()
+        tick = loop.time()
+        if self.recovering:
+            self._quiet_since = tick
+        while self._running():
+            now = loop.time()
+            self.bridge._refresh_grants()
+            if self._quiet_since is None and self.backlog_bytes() > MAX_PENDING_BYTES:
+                raise MicOverrun
+            self._collect(now)
+            if self._quiet_since is not None and now - self._quiet_since >= QUIET_GAP_SECONDS:
+                self._quiet_since = None
+                self._on_quiet_gap()
+            payload = bytes(self._pending[:FRAME_BYTES])
+            del self._pending[:FRAME_BYTES]
+            if not self._running():
+                return
+            if self._awaiting_onset:
+                if payload and any(voiced_windows(payload)):
+                    self._awaiting_onset = False
+                    self._on_fresh_input()
+                else:
+                    payload = b''  # Quiet noise must not look like a fresh utterance.
+            await self.send(audio_append(payload.ljust(FRAME_BYTES, b'\x00')))
+            tick = next_mic_tick(tick, loop.time())
+            await asyncio.sleep(max(0, tick - loop.time()))
+
+    def _collect(self, now: float) -> None:
+        bridge = self.bridge
+        epoch, pause, frames = self.receiver.poll_chained_pcm()
+        for frame in frames:
+            if not bridge._current((bridge.capture_generation, epoch, pause), frame):
+                continue
+            if self._quiet_since is not None:
+                # An open mic can deliver nonzero room noise forever: judge each
+                # 20 ms window, and discard the tail of the damaged utterance.
+                if frame.pcm is None or (frame.pcm and any(voiced_windows(to_foundry(frame.pcm)))):
+                    self._quiet_since = now
+                continue
+            if frame.pcm is None:
+                self._pending.clear()  # The receiver ended this stream.
+                continue
+            if not frame.pcm:
+                continue
+            pcm = to_foundry(frame.pcm)
+            if len(self._pending) + len(pcm) > MAX_PENDING_BYTES:
+                raise MicOverrun
+            if self.activity.observe(pcm, now):
+                self._on_activity(now)
+            self._pending.extend(pcm)
+            self._capture = (epoch, pause, frame.ssrc, frame.user_id)
+        if self._pending and (self._capture is None or not bridge._speaker_allowed(bridge.owner)
+                              or not self.receiver.stream_is_current(*self._capture)):
+            self._pending.clear()
