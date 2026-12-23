@@ -2,7 +2,9 @@
 
 import asyncio
 import logging
+import sys
 import time
+import traceback
 from collections.abc import Callable
 from contextlib import nullcontext
 from contextvars import copy_context
@@ -14,6 +16,12 @@ logger = logging.getLogger(__name__)
 # AudioPlayer catches up to its original clock even after a send that was slow
 # but did not time out. Pace against actual handoff, not the last attempt.
 _MIN_SPEECH_PACKET_SPACING = 0.018
+
+
+def _loop_stack(loop) -> str:
+    """Where the loop thread is right now: whatever starved this frame's send."""
+    frame = sys._current_frames().get(getattr(loop, '_thread_id', None))
+    return '' if frame is None else '; loop thread is in:\n' + ''.join(traceback.format_stack(frame, limit=12))
 
 
 class PlayoutFence:
@@ -94,8 +102,9 @@ class FencedVoiceClient(discord.VoiceClient):
             now = time.monotonic()
             if now >= getattr(self, "_next_late_audio_log", 0):
                 self._next_late_audio_log = now + 30
-                logger.warning("Discord voice frame missed its send deadline (%s); keeping the player running",
-                               "after loop entry" if entered_loop else "waiting for loop")
+                logger.warning("Discord voice frame missed its send deadline (%s); keeping the player running%s",
+                               "after loop entry" if entered_loop else "waiting for loop",
+                               "" if entered_loop else _loop_stack(self.loop))
 
     async def _send_fenced(self, frame: FencedPCM, deadline: float) -> None:
         fence = frame.fence
