@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from enum import StrEnum
+from typing import Any
 
-from websockets.asyncio.client import connect
+from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed
 
 from . import idle
@@ -38,6 +40,7 @@ class Outcome(StrEnum):
     STOPPED = 'stopped'                # The bridge was asked to close.
     CALL_ENDED = 'call_ended'          # Discord call, caller or binding changed.
     IDLE = 'idle_timeout'
+    STANDBY = 'standby'                # Idle with standby on: Azure closes, Discord stays.
     WORK_TIMEOUT = 'work_timeout'
     MIC_OVERRUN = 'mic_overrun'        # Damaged request; recoverable with a fresh session.
     TRANSPORT_LOST = 'transport_lost'  # Socket dropped, or the provider lost its upstream.
@@ -50,10 +53,12 @@ class BridgeFailure(Exception):
 
 
 class ProviderSession:
-    def __init__(self, bridge, mixer, key: str, *, recovering: bool):
+    def __init__(self, bridge, mixer, key: str, *, recovering: bool, standby=None, woke: bool = False):
         self.bridge = bridge
         self.key = key
         self.recovering = recovering
+        self.standby = standby  # Opt-in StandbyWake: idle parks the call instead of ending it.
+        self.woke = woke
         self.loop = asyncio.get_running_loop()
         self.trace = VoiceTrace(self.loop.time, bridge.deployment)
         self.ledger = TranscriptLedger()
@@ -64,17 +69,19 @@ class ProviderSession:
         self.closed_reason: str | None = None
         self.closing = False
         self.clean = False
-        self.ws = None
+        self.ws: ClientConnection  # Bound by run() for the session's lifetime.
         self.captions = None
         # A reseeded provider may greet from history. Until fresh caller input,
         # keep it quiet except for the retry prompt we explicitly request.
-        self.fresh_input = not recovering
+        self.fresh_input = not (recovering or woke)
         self.allow_retry_speech = False
         self.quiet_gap = asyncio.Event()
         self.retry_notice: asyncio.Task | None = None
         self.idle_warning: asyncio.Task | None = None
         self.last_mouth = self.last_commentary = float('-inf')
-        self.idle_timer: VoiceIdleTimer | None = None
+        self.idle_timer = VoiceIdleTimer(self.loop.time(), idle_seconds=idle.IDLE_SECONDS,
+                                         warning_seconds=idle.IDLE_WARNING_SECONDS,
+                                         work_seconds=idle.DELEGATED_VOICE_LIMIT_SECONDS)
         self.mic: MicPump | None = None
         self._sent = 0
 
@@ -102,6 +109,16 @@ class ProviderSession:
     @property
     def busy(self) -> bool:
         return bool(self.handoffs.workers) or self.bridge.pending_turn is not None
+
+    def _standby_busy(self, now: float) -> bool:
+        """Standby also waits for a casual answer, or the retry cue after a damaged wake."""
+        if self.standby is None:
+            return False
+        mic = self.mic
+        last_mic = mic.activity.last_voiced if mic is not None else float('-inf')
+        return ((mic is not None and mic.damaged_wake and self.retry_notice is None)
+                or now - max(self.last_mouth, self.ledger.last_input_at, last_mic) < .75
+                or self.playout.draining)
 
     # -- lifecycle ------------------------------------------------------
 
@@ -180,15 +197,14 @@ class ProviderSession:
         self.captions = await self.bridge.open_captions(self.trace)
 
     async def _live(self, reader: asyncio.Task) -> Outcome:
-        self.idle_timer = VoiceIdleTimer(self.loop.time(), idle_seconds=idle.IDLE_SECONDS,
-                                         warning_seconds=idle.IDLE_WARNING_SECONDS,
-                                         work_seconds=idle.DELEGATED_VOICE_LIMIT_SECONDS)
+        self.idle_timer.caller_activity(self.loop.time())
         self.mic = MicPump(self.bridge, self._send_raw, recovering=self.recovering,
                            on_activity=self.idle_timer.caller_activity,
                            on_quiet_gap=self.quiet_gap.set, on_fresh_input=self._fresh_input,
-                           running=self.running)
+                           running=self.running, wake=self.standby if self.woke else None)
         tasks = {asyncio.create_task(self.mic.run()): 'mic', asyncio.create_task(self._control()): 'control'}
-        captions = asyncio.create_task(self._pump_captions()) if self.captions is not None else None
+        captions = (asyncio.create_task(self._pump_captions(self.captions))
+                    if self.captions is not None else None)
         try:
             done, _ = await asyncio.wait((*tasks, reader), return_when=asyncio.FIRST_COMPLETED)
             self.closing = True  # Fence late provider events before awaiting cleanup.
@@ -234,9 +250,10 @@ class ProviderSession:
     # -- provider events ------------------------------------------------
 
     async def _read(self) -> None:
-        handlers = {Started: self._on_started, Closed: self._on_closed, OutputAudio: self._on_audio,
-                    Transcript: self._on_transcript, DelegationCreated: self._on_delegation,
-                    ProviderError: self._on_error}
+        handlers: dict[type, Callable[[Any], None]] = {
+            Started: self._on_started, Closed: self._on_closed, OutputAudio: self._on_audio,
+            Transcript: self._on_transcript, DelegationCreated: self._on_delegation, ProviderError: self._on_error,
+        }
         async for raw in self.ws:
             event = parse(raw)
             if event is None:
@@ -310,15 +327,21 @@ class ProviderSession:
             await self.handoffs.flush_updates()
             if self.quiet_gap.is_set() and self.retry_notice is None and self.started.is_set():
                 await self._request_retry()
+            # Delegated work also holds the call while its reply finishes playing.
             draining = timer.busy_since is not None and (now - self.last_commentary < 2.5 or self.playout.draining)
-            action = timer.check(now, busy=self.busy or draining)
+            action = timer.check(now, busy=self.busy or draining or self._standby_busy(now))
             if action is IdleAction.WORK_TIMEOUT:
                 self.trace('voice_work_timeout')
                 return Outcome.WORK_TIMEOUT
             if action is IdleAction.IDLE_TIMEOUT:
+                if self.standby is not None:
+                    self.closing = True
+                    self.standby.arm()
+                    self.trace('standby_idle')
+                    return Outcome.STANDBY
                 self.trace('idle_timeout')
                 return Outcome.IDLE
-            if action is IdleAction.WARN:
+            if action is IdleAction.WARN and self.standby is None:
                 self._warn_idle()
             await asyncio.sleep(.02)
         return None
@@ -341,8 +364,7 @@ class ProviderSession:
             still_relevant=lambda: timer.warning_current and not self.busy and not self.closing,
         ))
 
-    async def _pump_captions(self) -> None:
-        writer = self.captions
+    async def _pump_captions(self, writer) -> None:
         while writer.is_current() and not writer.disabled:
             now = self.loop.time()
             if writer.ready(now):

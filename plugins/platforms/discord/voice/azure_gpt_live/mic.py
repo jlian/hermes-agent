@@ -77,7 +77,7 @@ class MicPump:
 
     def __init__(self, bridge, send: Callable[[str], Awaitable[None]], *, recovering: bool,
                  on_activity: Callable[[float], None], on_quiet_gap: Callable[[], None],
-                 on_fresh_input: Callable[[], None], running: Callable[[], bool]):
+                 on_fresh_input: Callable[[], None], running: Callable[[], bool], wake=None):
         self.bridge = bridge
         self.receiver = bridge.receiver
         self.send = send
@@ -88,19 +88,26 @@ class MicPump:
         self._running = running
         self._pending = bytearray()
         self._capture = None
+        # A standby wake hands over its pre-roll when this pump starts.
+        self._wake = wake
+        self.damaged_wake = False
         # After a damaged request: discard until a real quiet gap, then admit
         # only silence until a fresh voiced onset.
         self._quiet_since: float | None = None
-        self._awaiting_onset = recovering
-        self.recovering = recovering
+        self._blank_until_onset = recovering
+        self._awaiting_onset = recovering or wake is not None
 
     def backlog_bytes(self) -> int:
         return len(self._pending) + self.receiver.chained_backlog_bytes(self.bridge.owner) // 4
 
     async def run(self) -> None:
         loop = asyncio.get_running_loop()
+        if self._wake is not None:
+            pre_roll, self._capture, self.damaged_wake = await self._wake.finish(take=True)
+            self._pending.extend(pre_roll)
+            self._blank_until_onset = self._blank_until_onset or self.damaged_wake
         tick = loop.time()
-        if self.recovering:
+        if self._blank_until_onset:
             self._quiet_since = tick
         while self._running():
             now = loop.time()
@@ -119,7 +126,7 @@ class MicPump:
                 if payload and any(voiced_windows(payload)):
                     self._awaiting_onset = False
                     self._on_fresh_input()
-                else:
+                elif self._blank_until_onset:
                     payload = b''  # Quiet noise must not look like a fresh utterance.
             await self.send(audio_append(payload.ljust(FRAME_BYTES, b'\x00')))
             tick = next_mic_tick(tick, loop.time())
@@ -142,13 +149,17 @@ class MicPump:
                 continue
             if not frame.pcm:
                 continue
+            incoming = (epoch, pause, frame.ssrc, frame.user_id)
+            if self._wake is not None and self._pending and self._capture != incoming:
+                self._pending.clear()  # Wake pre-roll continues only in its own stream.
             pcm = to_foundry(frame.pcm)
             if len(self._pending) + len(pcm) > MAX_PENDING_BYTES:
                 raise MicOverrun
             if self.activity.observe(pcm, now):
                 self._on_activity(now)
             self._pending.extend(pcm)
-            self._capture = (epoch, pause, frame.ssrc, frame.user_id)
+            self._capture = incoming
         if self._pending and (self._capture is None or not bridge._speaker_allowed(bridge.owner)
+                              or (self._wake is not None and bridge._caller_muted() is not False)
                               or not self.receiver.stream_is_current(*self._capture)):
             self._pending.clear()

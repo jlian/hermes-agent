@@ -21,7 +21,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from plugins.platforms.discord.voice.grok_audio import upsample_24k_mono_to_48k_stereo
-from plugins.platforms.discord.voice_mixer import _require_numpy
+from plugins.platforms.discord.voice_mixer import FRAME_SIZE, _require_numpy
 
 DISCORD_BYTES_PER_SECOND = 48_000 * 2 * 2
 MAX_QUEUED_SECONDS = 4.0
@@ -69,8 +69,12 @@ class Playout:
 
     @property
     def draining(self) -> bool:
-        """Accepted speech has not yet been handed to the packet writer."""
-        return self._handed < self._audible_end and self.child.buffered_bytes > 0
+        """Accepted speech has not yet been handed to the packet writer.
+
+        A sub-frame tail waits for more audio before Discord reads it, so it
+        cannot hold a call open on its own.
+        """
+        return self._handed < self._audible_end and self.child.buffered_bytes >= FRAME_SIZE
 
     def accept(self, pcm24: bytes) -> Accepted:
         np = _require_numpy()

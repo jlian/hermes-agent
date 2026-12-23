@@ -45,8 +45,8 @@ async def standby_call(capture, monkeypatch, tmp_path, *, initially_muted=True):
                              history=history, send=send_notice)
     adapter._client = SimpleNamespace(user=guild.me, get_channel=lambda cid: thread if cid == 8 else None,
                                       get_guild=lambda gid: guild if gid == 7 else None)
-    monkeypatch.setattr(azure_gpt_live, 'IDLE_SECONDS', .3)
-    monkeypatch.setattr(azure_gpt_live, 'IDLE_WARNING_SECONDS', .1)
+    monkeypatch.setattr(azure_gpt_live.idle, 'IDLE_SECONDS', .3)
+    monkeypatch.setattr(azure_gpt_live.idle, 'IDLE_WARNING_SECONDS', .1)
     monkeypatch.setattr('speech.voice.live_policy.voice_section', dict)
     monkeypatch.setattr('hermes_constants.get_hermes_home', lambda: tmp_path)
     sessions, closed, mic = asyncio.Queue(), asyncio.Queue(), asyncio.Queue()

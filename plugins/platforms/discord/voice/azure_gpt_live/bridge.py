@@ -13,8 +13,10 @@ import logging
 from collections import deque
 from typing import Callable
 
+from ..foundry_standby import StandbyWake
 from ..nemotron import ChainedInput
 from .config import private_owner
+from .mic import to_foundry
 from .session import Outcome, ProviderSession
 from .trace import trace_home
 
@@ -47,6 +49,7 @@ class FoundryInput(ChainedInput):
         self.caption_emoji = caption_emoji if caption_emoji is not None else (
             emojis.get(str(owner), emojis.get(owner)) if isinstance(emojis, dict) else None
         )
+        self.standby_enabled = isinstance(settings, dict) and settings.get('standby') is True
         receiver._azure_gpt_live = True
         receiver.MIN_SPEECH_DURATION = 0.02  # Send each packet; GPT-Live decides the speech boundary.
         receiver._foundry_input = self
@@ -87,12 +90,13 @@ class FoundryInput(ChainedInput):
         return True
 
     def complete_turn(self, user_id, generation, request, response, *, interrupted):
-        if not self._owns(user_id, generation, request):
+        pending = self.pending_turn
+        if pending is None or not self._owns(user_id, generation, request):
             return False
         from agent.redact import redact_for_egress
 
         text = '' if interrupted else redact_for_egress(response or '')
-        self.pending_turn[2].set_result(text if text.strip() else 'There is no spoken result. Check the text thread.')
+        pending[2].set_result(text if text.strip() else 'There is no spoken result. Check the text thread.')
         return True
 
     def recent_voice_context(self, user_id, generation, request):
@@ -149,6 +153,12 @@ class FoundryInput(ChainedInput):
 
     def _capture_generation(self):
         return super()._capture_generation() if self.current() else None
+
+    def _caller_muted(self):
+        state = self.adapter._voice_clients[self.guild_id].channel.voice_states.get(self.owner)
+        if state is not None:
+            return bool(getattr(state, 'self_mute', False) or getattr(state, 'mute', False))
+        return None
 
     async def seed_history(self) -> list:
         seed = getattr(self.adapter, '_foundry_seed_history', None)
@@ -235,25 +245,35 @@ class FoundryInput(ChainedInput):
 
     async def _run(self, mixer, key):
         loop = asyncio.get_running_loop()
+        standby = StandbyWake(self, to_foundry) if self.standby_enabled else None
         last_reset = None
+        woke = False
         try:
             while self.current() and not self.stop_requested.is_set():
-                recovering = last_reset is not None
-                outcome = await self._session(mixer, key, recovering=recovering, last_reset=last_reset)
+                outcome = await self._session(mixer, key, last_reset=last_reset, standby=standby, woke=woke)
                 if outcome is None:
                     return
-                last_reset = loop.time()
+                if outcome is Outcome.STANDBY and standby is not None:
+                    await standby.wake.wait()
+                    if not standby.triggered or not self._speaker_allowed(self.owner):
+                        return
+                    last_reset, woke = None, True
+                    continue
+                last_reset, woke = loop.time(), False
                 try:
                     await asyncio.wait_for(self.stop_requested.wait(), timeout=RECONNECT_PAUSE_SECONDS)
                 except TimeoutError:
                     pass
         finally:
+            if standby is not None:
+                await standby.finish()
             self.receiver.update_capture_grants(frozenset())
 
-    async def _session(self, mixer, key, *, recovering, last_reset) -> bool | None:
-        """Run one provider session; True to reconnect, None to end the call."""
+    async def _session(self, mixer, key, *, last_reset, standby, woke) -> Outcome | None:
+        """Run one provider session; the outcome to continue from, or None to end the call."""
         loop = asyncio.get_running_loop()
-        session = self.session = ProviderSession(self, mixer, key, recovering=recovering)
+        recovering = last_reset is not None
+        session = self.session = ProviderSession(self, mixer, key, recovering=recovering, standby=standby, woke=woke)
         # Provider offsets and IDs restart with the socket. Never match new events
         # against card challenges or updates from the previous one.
         self.context_before = self.approval_card = self.clarify_card = None
@@ -266,7 +286,8 @@ class FoundryInput(ChainedInput):
                 raise
             outcome = Outcome.MIC_OVERRUN  # The replacement session could not start.
         finally:
-            self.receiver.update_capture_grants(frozenset())
+            if outcome is not Outcome.STANDBY:  # A parked call keeps listening for its wake.
+                self.receiver.update_capture_grants(frozenset())
             recover = (outcome in _RECOVERABLE and session.started.is_set()
                        and (last_reset is None or loop.time() - last_reset >= RECOVERY_WINDOW_SECONDS))
             if outcome is not None and not recover and self.current() and not self.stop_requested.is_set():
@@ -277,7 +298,9 @@ class FoundryInput(ChainedInput):
             log.info('Discord Azure GPT-Live finished: outcome=%s clean=%s PCM=%d transcript_fragments=%d/%d',
                      outcome, session.clean, self.received_audio, len(session.ledger.input),
                      len(session.ledger.output))
-        return True if recover else None
+        if outcome is Outcome.STANDBY:
+            return outcome
+        return outcome if recover else None
 
     async def _save_trace(self, session):
         if not session.trace.events:
