@@ -610,7 +610,7 @@ class GatewayVoiceMixin(GatewayVoiceRealtimeMixin):
     def _steer_foundry_target(self, target, correction) -> bool:
         _, event, agent = target
         return (callable(getattr(agent, 'steer', None))
-                and self._steer_running_agent(agent, self._steer_text_with_origin(correction, event)))
+                and self._steer_running_agent(agent, self._steer_text_with_origin(correction, event)))  # ty: ignore[missing-attribute]  # GatewayRunner mixin
 
     async def _route_foundry_followup(self, guild_id, user_id, generation, request, utterance, *, adapter, is_current):
         from gateway.profile_scope_prefetch import prefetched_profile_scopes
@@ -618,8 +618,10 @@ class GatewayVoiceMixin(GatewayVoiceRealtimeMixin):
         # Authorizing the caller binds their profile scope, which reads profile files; this route
         # authorizes several times, so read them once off the loop (a 477 ms loop stall in a call).
         source = self._voice_channel_source(adapter, guild_id, user_id)
-        homes = [] if source is None else [self._authorization_home_for_source(source),
-                                           self._resolve_profile_home_for_source(source)]
+        homes = [] if source is None else [
+            self._authorization_home_for_source(source),  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            self._resolve_profile_home_for_source(source),  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+        ]
         async with prefetched_profile_scopes(homes):
             return await self._route_foundry_followup_scoped(
                 guild_id, user_id, generation, request, utterance, adapter=adapter, is_current=is_current)

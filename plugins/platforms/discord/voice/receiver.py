@@ -6,14 +6,12 @@ imports this module without the Discord extra installed.
 """
 from __future__ import annotations
 
-import asyncio
 import logging
 import struct
 import subprocess
 import threading
 import time
 from collections import defaultdict
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -30,10 +28,13 @@ class ChainedPCM:
     offset: int
     pcm: bytes | None
     clip: bytes | None
+    # False once a packet was lost/late or the stream overflowed. Streaming consumers keep the
+    # audio; Nemotron, which must match its final clip byte for byte, treats it as failed.
+    exact: bool = True
 
 
 class _OpusDecoder(Protocol):
-    def decode(self, data: bytes, /) -> bytes: ...
+    def decode(self, data: bytes | None, /) -> bytes: ...
 
 
 class VoiceReceiver:
@@ -46,6 +47,8 @@ class VoiceReceiver:
     CHANNELS = 2               # Discord sends stereo
     MAX_UTTERANCE_BYTES = 30 * SAMPLE_RATE * CHANNELS * 2
     REKEY_FAILURE_STREAK = 25  # consecutive NaCl failures → re-resolve creds
+    # Lost packets (seq gaps) Opus conceals per stream; a longer gap is not padded.
+    MAX_CONCEALED_PACKETS = 5
     DAVE_MAGIC_MARKER = b"\xfa\xfa"  # last 2 bytes of every DAVE protocol frame
     # davey decrypt-failure reasons that mean the frame is plain Opus, not ciphertext.
     DAVE_PLAIN_OPUS_REASONS = ("NoDecryptorForUser", "UnencryptedWhenPassthroughDisabled")
@@ -81,10 +84,7 @@ class VoiceReceiver:
         self.chained_input = False
         self._azure_gpt_live = False
         self._foundry_input = None
-        self._capture_loop: asyncio.AbstractEventLoop | None = None
-        self._authorize_capture: Callable[[int], bool] | None = None
         self._capture_grants: frozenset[int] = frozenset()
-        self._pending_rtp = 0
         self._stream_offsets: dict[int, int] = {}
         self._stream_sequences: dict[int, int] = {}
         self._stream_inexact: set[int] = set()
@@ -351,17 +351,15 @@ class VoiceReceiver:
         except Exception as e:
             logger.warning("Could not install hook on live ws: %s", e)
 
-    def set_chained_capture(self, authorize: Callable[[int], bool] | None = None) -> None:
-        """Install/remove loop-owned authorization; never inherit legacy PCM or a decoder."""
+    def set_chained_capture(self, enabled: bool = False) -> None:
+        """Switch grant-gated streaming capture on/off; never inherit legacy PCM or a decoder."""
         with self._lock:
-            if self._authorize_capture == authorize:
+            if self.chained_input == enabled:
                 return
             self._discard_pending_locked()
             self._decoders.clear()
             self._capture_grants = frozenset()
-            self._capture_loop = asyncio.get_running_loop() if authorize is not None else None
-            self._authorize_capture = authorize
-            self.chained_input = authorize is not None
+            self.chained_input = enabled
 
     def update_capture_grants(self, grants: frozenset[int]) -> None:
         """Publish loop-observed authorization, invalidating old capture on any revocation."""
@@ -378,58 +376,21 @@ class VoiceReceiver:
 
     def _on_packet(self, data: bytes):
         with self._lock:
-            loop = self._capture_loop
             epoch, pause = self._capture_epoch, self._pause_epoch
             if not self._running or self._paused:
                 return
-            if loop is not None:
-                if len(data) < 16 or (data[0] >> 6) != 2 or (data[1] & 0x7F) != 0x78:
+            user_id = 0
+            if self.chained_input:
+                # Decode here on Discord's socket thread, only for a speaker the event loop granted
+                # (update_capture_grants). The loop re-checks live policy before any PCM leaves, and
+                # a revocation discards everything buffered, so no per-packet hop to the loop.
+                if len(data) < 16:
                     return
                 ssrc = struct.unpack_from('>I', data, 8)[0]
-                user_id = self._ssrc_to_user.get(ssrc)
-                if not user_id or ssrc == self._bot_ssrc:
+                user_id = self._ssrc_to_user.get(ssrc, 0)
+                if not user_id or ssrc == self._bot_ssrc or user_id not in self._capture_grants:
                     return
-                try:
-                    same_loop = asyncio.get_running_loop() is loop
-                except RuntimeError:  # Discord's SocketReader thread
-                    same_loop = False
-                if not same_loop:
-                    # An immutable grant must already exist at UDP arrival. Retain only bounded
-                    # ciphertext and recheck on the owning loop before decryption/Opus capture.
-                    if user_id not in self._capture_grants:
-                        return
-                    if self._pending_rtp >= 64:
-                        self._discard_pending_locked()
-                        return
-                    self._pending_rtp += 1
-                    try:
-                        loop.call_soon_threadsafe(self._receive_chained, data, epoch, pause, user_id, True)
-                    except RuntimeError:  # loop closed
-                        self._pending_rtp -= 1
-                    return
-        if loop is None:
-            self._receive_packet(data, epoch, pause)
-        else:
-            self._receive_chained(data, epoch, pause, user_id, False)
-
-    def _receive_chained(self, data: bytes, epoch: int, pause: int, user_id: int, queued: bool):
-        ssrc = struct.unpack_from('>I', data, 8)[0]
-        with self._lock:
-            if queued:
-                self._pending_rtp -= 1
-            if (not self._running or self._paused or epoch != self._sync_capture_epoch()
-                    or pause != self._pause_epoch or self._ssrc_to_user.get(ssrc) != user_id):
-                return
-            authorize = self._authorize_capture
-        if authorize is not None and authorize(user_id):
-            # For packets captured directly on the owning loop, this check itself witnesses
-            # authorization. Record the grant so later denial also fences sub-minimum PCM.
-            if not queued:
-                with self._lock:
-                    if epoch != self._capture_epoch:
-                        return
-                    self._capture_grants |= {user_id}
-            self._receive_packet(data, epoch, pause, user_id)
+        self._receive_packet(data, epoch, pause, user_id)
 
     def _receive_packet(self, data: bytes, ingress_epoch: int, ingress_pause: int, witnessed=0):
         if not self._running or self._paused:
@@ -577,14 +538,25 @@ class VoiceReceiver:
             with self._lock:
                 if epoch != self._capture_epoch or pause_epoch != self._pause_epoch:
                     return
+                concealed = 0
+                if self.chained_input:
+                    previous = self._stream_sequences.get(ssrc)
+                    step = 1 if previous is None else (seq - previous) % 65536
+                    if step == 0 or step > 32768:
+                        return  # duplicate or late: Opus decoder state only moves forward
+                    if step > 1:
+                        self._stream_inexact.add(ssrc)
+                        concealed = min(step - 1, self.MAX_CONCEALED_PACKETS)
+                    self._stream_sequences[ssrc] = seq
                 if ssrc not in self._decoders:
                     import discord
                     # ty's isolated env lacks the SDK; discord/__init__ imports .opus.
                     self._decoders[ssrc] = discord.opus.Decoder()  # ty: ignore[missing-attribute]
                 decoder = self._decoders[ssrc]
-            pcm = decoder.decode(decrypted)
+            # Opus packet-loss concealment keeps the phrase's timing across a lost packet.
+            pcm = b''.join(decoder.decode(None) for _ in range(concealed)) + decoder.decode(decrypted)
             self._decode_ok += 1
-            self._buffer_decoded(ssrc, user_id, pcm, epoch, pause_epoch, seq)
+            self._buffer_decoded(ssrc, user_id, pcm, epoch, pause_epoch)
         except Exception as e:
             with self._lock:
                 if epoch == self._capture_epoch:
@@ -592,21 +564,17 @@ class VoiceReceiver:
             logger.debug("Opus decode error for SSRC %s; reset decoder: %s", ssrc, e)
             return
 
-    def _buffer_decoded(self, ssrc, user_id, pcm, epoch, pause_epoch, seq=None):
+    def _buffer_decoded(self, ssrc, user_id, pcm, epoch, pause_epoch):
         with self._lock:
             if (not self._running or self._paused or epoch != self._sync_capture_epoch()
-                    or pause_epoch != self._pause_epoch):
+                    or pause_epoch != self._pause_epoch
+                    or (self.chained_input and user_id not in self._capture_grants)):
                 return
             note_packet_speaker(self, ssrc, user_id)
             buf = self._buffers[ssrc]
             room = self.MAX_UTTERANCE_BYTES - len(buf)
-            if self.chained_input:
-                previous = self._stream_sequences.get(ssrc)
-                if (len(pcm) > room or len(pcm) % 4
-                        or (seq is not None and previous is not None and seq != (previous + 1) % 65536)):
-                    self._stream_inexact.add(ssrc)
-                if seq is not None:
-                    self._stream_sequences[ssrc] = seq
+            if self.chained_input and (len(pcm) > room or len(pcm) % 4):
+                self._stream_inexact.add(ssrc)
             if room > 0:
                 buf.extend(pcm[:room])
             # Keep tracking speech until silence even after discarding the excess.
@@ -676,10 +644,9 @@ class VoiceReceiver:
             if (chained and long_enough and captured and mapped == captured
                     and not self._paused and ssrc not in self._stream_paused):
                 offset = self._stream_offsets.get(ssrc, 0)
-                delta = None
-                if ssrc not in self._stream_inexact and len(buf) - offset <= 2 * bytes_per_second:
-                    delta = bytes(buf[offset:])
-                out.append(ChainedPCM(ssrc, captured, offset, delta, bytes(buf) if ended else None))
+                exact = ssrc not in self._stream_inexact and len(buf) - offset <= 2 * bytes_per_second
+                out.append(ChainedPCM(ssrc, captured, offset, bytes(buf[offset:]),
+                                      bytes(buf) if ended else None, exact))
                 self._stream_offsets[ssrc] = len(buf)
             if ended or idle >= self.SILENCE_THRESHOLD * 2:
                 self._buffers.pop(ssrc, None)

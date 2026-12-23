@@ -4,6 +4,7 @@ import base64
 import json
 import math
 import struct
+import threading
 import wave
 from types import SimpleNamespace
 
@@ -17,7 +18,9 @@ from plugins.platforms.discord.voice.receiver import VoiceReceiver
 @pytest.fixture
 def capture(monkeypatch):
     import discord
-    monkeypatch.setattr(discord.opus, 'Decoder', lambda: SimpleNamespace(decode=lambda pcm: pcm))
+    # decode(None) is Opus packet-loss concealment: one 20 ms stereo frame.
+    monkeypatch.setattr(discord.opus, 'Decoder', lambda: SimpleNamespace(
+        decode=lambda pcm: bytes(3840) if pcm is None else pcm))
     now = [100.0]
     monkeypatch.setattr('plugins.platforms.discord.voice.receiver.time',
                         SimpleNamespace(monotonic=lambda: now[0]))
@@ -73,6 +76,30 @@ def frames(count, offset=0):
                                   int(21000 * math.cos(i * 0.35)))
                      for i in range(start, start + 960))
             for start in range(offset * 960, (offset + count) * 960, 960)]
+
+
+def test_lost_packet_is_concealed_and_the_phrase_continues(capture):
+    _, receiver, _, push, _, _ = capture
+    receiver.set_chained_capture(True)
+    receiver.update_capture_grants(frozenset({42}))
+    push(frames(30))
+    push(frames(10, 31), drop=1)
+    push(frames(1, 90), drop=-2)  # arrives after a newer packet: dropped, not decoded
+    _, _, [frame] = receiver.poll_chained_pcm()
+    assert not frame.exact
+    assert frame.pcm == b''.join(frames(30)) + bytes(3840) + b''.join(frames(10, 31))
+
+
+def test_socket_thread_burst_is_kept_while_the_loop_is_busy(capture):
+    _, receiver, _, push, _, _ = capture
+    receiver.set_chained_capture(True)
+    receiver.update_capture_grants(frozenset({42}))
+    burst = frames(100)  # 2 s of audio with no event loop draining anything
+    worker = threading.Thread(target=push, args=(burst,))
+    worker.start()
+    worker.join(5)
+    _, _, [frame] = receiver.poll_chained_pcm()
+    assert frame.exact and frame.pcm == b''.join(burst)
 
 
 @pytest.mark.asyncio

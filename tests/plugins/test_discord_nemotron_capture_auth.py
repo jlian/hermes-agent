@@ -85,6 +85,7 @@ async def test_regrant_drops_queued_old_pcm_and_resets_decoder(capture, monkeypa
         assert old.queue.empty(), 'revoked PCM remains queued'
         assert 42 not in receiver._decoders, 'revoked decoder remains'
         authorized = True
+        await chained.poll()  # a grant reaches the receiver on the loop's next capture poll
         push(frames(30, 100))
         await asyncio.gather(old.task, return_exceptions=True)
         await chained.poll()
@@ -111,11 +112,11 @@ async def test_regrant_cannot_resurrect_held_final(capture, monkeypatch):
         current = chained.committing
         assert commit and current and current()
         authorized = False
-        # Observe denial at packet capture, without a consumer poll or send.
-        push(frames(1, 70))
+        await chained.poll()  # the next capture tick observes the denial
         authorized = True
+        await chained.poll()
         release.set()
-        await commit
+        await asyncio.gather(commit, return_exceptions=True)
         assert not current() and not sink, 'regrant resurrected a revoked final'
 
 

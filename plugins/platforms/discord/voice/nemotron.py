@@ -39,7 +39,7 @@ class Utterance:
         self.task = asyncio.create_task(self._run())
 
     def feed(self, frame: ChainedPCM) -> bool:
-        if frame.pcm is None or frame.offset != self.offset or self.task.done():
+        if frame.pcm is None or not frame.exact or frame.offset != self.offset or self.task.done():
             return False
         try:
             if frame.pcm:
@@ -263,7 +263,7 @@ class ChainedInput:
 
     def enable_capture(self) -> None:
         if not self.receiver.chained_input:
-            self.receiver.set_chained_capture(self._capture_allowed)
+            self.receiver.set_chained_capture(True)
             self._refresh_grants()
 
     def _refresh_grants(self) -> None:

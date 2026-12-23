@@ -282,6 +282,9 @@ class FoundryInput(ChainedInput):
         """Run one provider session; the outcome to continue from, or None to end the call."""
         loop = asyncio.get_running_loop()
         recovering = last_reset is not None
+        # A previous provider session clears its capture grant. Restore it before the
+        # replacement handshake so caller audio is not lost while the new socket starts.
+        self._refresh_grants()
         session = self.session = ProviderSession(self, mixer, key, recovering=recovering, standby=standby, woke=woke)
         # Provider offsets and IDs restart with the socket. Never match new events
         # against card challenges or updates from the previous one.
