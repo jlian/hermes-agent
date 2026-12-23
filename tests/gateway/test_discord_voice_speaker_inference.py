@@ -10,6 +10,7 @@ a participant in ``voice_states`` that ``members`` does not list, or a roster
 that only became unambiguous after the audio began.
 """
 
+import asyncio
 import struct
 import sys
 import time
@@ -220,12 +221,26 @@ def test_discard_does_not_relabel_a_packet_already_decoding():
     assert receiver.flush_pending() == []
 
 
-def test_new_voice_socket_does_not_relabel_buffered_utterance():
+def test_resumed_voice_websocket_preserves_buffered_utterance():
     receiver = _receiver([_member(BOT_ID, bot=True), _member(42)])
-    receiver.map_ssrc(100, 42)
     _capture(receiver, 100)
-    receiver._vc._connection.ws = object()
-    assert receiver.check_silence() == []
+    receiver._vc._connection.ws = new_ws = object()
+    asyncio.run(receiver._vc._connection.hook(new_ws, {"op": 9, "d": None}))
+    assert _speakers(receiver.check_silence()) == [42]
+
+
+def test_speaking_remap_discards_only_the_reassigned_ssrc_buffer():
+    receiver = _receiver([_member(BOT_ID, bot=True), _member(42), _member(77)])
+    receiver.map_ssrc(100, 42)
+    receiver.map_ssrc(101, 42)
+    receiver._buffers[100].extend(b"old owner")
+    receiver._buffers[101].extend(b"other stream")
+
+    receiver.map_ssrc(100, 77)
+
+    assert receiver._ssrc_to_user[100] == 77
+    assert 100 not in receiver._buffers
+    assert receiver._buffers[101] == b"other stream"
 
 
 @pytest.mark.parametrize("drain", ["check_silence", "flush_pending"])

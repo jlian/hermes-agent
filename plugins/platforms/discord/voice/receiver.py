@@ -189,18 +189,15 @@ class VoiceReceiver:
         """Re-resolve decryption state from the live connection.
 
         Cheap and idempotent (attribute reads plus one small copy), so
-        callers invoke it on every trigger — session description, DAVE
-        epoch prepare, a membership change in the channel, or a decrypt
-        failure streak — without needing to coalesce.
+        callers invoke it after session descriptions, DAVE transitions,
+        membership changes, or a decrypt failure streak. Credential changes
+        do not change Discord's SSRC-to-user mapping or invalidate decoded PCM.
         """
         if not self._running:
             return
         try:
             conn = self._vc._connection
             with self._lock:
-                if self.chained_input:
-                    self._discard_pending_locked()
-                    self._ssrc_to_user.clear()
                 self._resolve_credentials(conn)
             self._nacl_fail_streak = 0
             logger.info(
@@ -250,11 +247,10 @@ class VoiceReceiver:
 
     def map_ssrc(self, ssrc: int, user_id: int):
         with self._lock:
-            if self.chained_input:
-                self._sync_capture_epoch()
-                if ((mapped := self._ssrc_to_user.get(ssrc)) and mapped != user_id
-                        or (captured := self._capture_speaker.get(ssrc)) and captured != user_id):
-                    self._discard_pending_locked()
+            self._sync_capture_epoch()
+            if ((mapped := self._ssrc_to_user.get(ssrc)) and mapped != user_id
+                    or (captured := self._capture_speaker.get(ssrc)) and captured != user_id):
+                self._discard_ssrc_locked(ssrc)
             self._ssrc_to_user[ssrc] = user_id
 
     def install_speaking_hook(self) -> None:
@@ -265,10 +261,8 @@ class VoiceReceiver:
         conn = self._vc._connection
         original_hook = conn.hook
         receiver_self = self
-        described_ws = None
 
         async def wrapped_hook(ws, msg):
-            nonlocal described_ws
             chained = receiver_self.chained_input
             if chained and ws is not conn.ws:
                 if original_hook:
@@ -301,23 +295,22 @@ class VoiceReceiver:
             if isinstance(msg, dict):
                 op = msg.get("op")
                 immediate_transition = chained and op == 21 and (msg.get("d") or {}).get("transition_id") == 0
-                if chained and op == 13:  # CLIENT_DISCONNECT can arrive before guild membership hooks.
+                if op == 2:  # READY means a new voice session, not a resumable websocket.
+                    with receiver_self._lock:
+                        receiver_self._sync_capture_epoch()
+                        receiver_self._discard_pending_locked()
+                        receiver_self._ssrc_to_user.clear()
+                elif op == 13:  # CLIENT_DISCONNECT can arrive before guild membership hooks.
                     departed = str((msg.get("d") or {}).get("user_id"))
                     with receiver_self._lock:
                         stale = [ssrc for ssrc, user in receiver_self._ssrc_to_user.items() if str(user) == departed]
                         if stale:
-                            receiver_self._discard_pending_locked()
                             for ssrc in stale:
+                                receiver_self._discard_ssrc_locked(ssrc)
                                 del receiver_self._ssrc_to_user[ssrc]
                 elif chained and not receiver_self._running and (op in (4, 22, 24) or immediate_transition):
                     with receiver_self._lock:
                         receiver_self._sync_capture_epoch()
-                        # The first description completes this very handshake; a repeat on the same
-                        # socket is a new transport session. DAVE epochs keep SPEAKING (see above).
-                        if op == 4 and described_ws is ws:
-                            receiver_self._ssrc_to_user.clear()
-                    if op == 4:
-                        described_ws = ws
                 elif op in (4, 24):
                     receiver_self.refresh_credentials(f"voice ws op {op}")
                 elif op == 21:
@@ -766,20 +759,32 @@ class VoiceReceiver:
         self._stream_inexact.clear()
         self._stream_paused.clear()
 
+    def _discard_ssrc_locked(self, ssrc: int) -> None:
+        self._decoders.pop(ssrc, None)
+        self._buffers.pop(ssrc, None)
+        self._last_packet_time.pop(ssrc, None)
+        self._capture_speaker.pop(ssrc, None)
+        self._stream_offsets.pop(ssrc, None)
+        self._stream_sequences.pop(ssrc, None)
+        self._stream_inexact.discard(ssrc)
+        self._stream_paused.discard(ssrc)
+
     def _sync_capture_epoch(self) -> int:
-        """With the buffer lock held, discard PCM from an old transport or voice channel."""
+        """With the buffer lock held, discard PCM from an old voice transport or channel."""
         connection = getattr(self._vc, "_connection", None)
         ws = getattr(connection, "ws", None)
         udp = getattr(connection, "socket", None)
         channel = getattr(getattr(self._vc, "channel", None), "id", None)
-        if (ws is not self._capture_socket or channel != self._capture_channel
-                or self.chained_input and udp is not self._capture_udp):
-            self._capture_socket, self._capture_channel, self._capture_udp = ws, channel, udp
+        channel_changed = channel != self._capture_channel
+        transport_changed = channel_changed or udp is not self._capture_udp
+        if ws is not self._capture_socket:
+            self._capture_socket = ws
+        if transport_changed:
+            old_channel = self._capture_channel
+            self._capture_channel, self._capture_udp = channel, udp
             self._discard_pending_locked()
-            if self.chained_input:
+            if channel != old_channel:
                 self._ssrc_to_user.clear()
-        # A DAVE epoch change (anyone joining or leaving) keeps the SSRC map: the voice server
-        # assigns SSRCs, not MLS, and Discord never resends SPEAKING for an unchanged stream.
         return self._capture_epoch
 
     # --- PCM -> WAV conversion (for Whisper STT) ---

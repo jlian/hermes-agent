@@ -19,7 +19,7 @@ from tests.plugins.test_discord_nemotron_input import capture, frames
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('fenced', [False, True])
-async def test_handshake_speaking_survives_start_but_not_reconnect_or_rekey(capture, monkeypatch, fenced):
+async def test_handshake_speaking_survives_start_and_rekey_but_not_reconnect(capture, monkeypatch, fenced):
     adapter, _, _, _, sink, _ = capture
     adapter.config = PlatformConfig(enabled=True, extra={'nemotron_streaming': True})
     for name in ('clients', 'receivers', 'locks', 'sources', 'mixers', 'listen_tasks'):
@@ -122,19 +122,28 @@ async def test_handshake_speaking_survives_start_but_not_reconnect_or_rekey(capt
             messages.append(describe(key))
             await conn._inner_connect(False, False, False, False)
             assert conn.ws is not old_ws and vc.channel.id == 22
+            await conn.hook(conn.ws, {'op': 2, 'd': {'ssrc': 999}})
             await old_ws.received_message(speaking(42))
             await push(42, frames(30, 200))
             await chained.poll()
             assert chained.stream is None and not receiver._decoders
 
             await conn.ws.received_message(speaking(42))
-            await push(42, frames(30, 300))
+            first = frames(30, 300)
+            await push(42, first)
             await chained.poll()
             assert chained.stream is not None
+            stream = chained.stream
+            decoder = receiver._decoders[42]
             await conn.ws.received_message(describe(rekey))
-            await push(42, frames(30, 400), rekey)
+            assert receiver._ssrc_to_user[42] == 42
+            assert receiver._decoders[42] is decoder
+            after_rekey = frames(30, 400)
+            await push(42, after_rekey, rekey)
             await chained.poll()
-            assert chained.stream is None and not receiver._decoders
+            assert chained.stream is stream
+            assert stream.queue.get_nowait() == b''.join(first)
+            assert stream.queue.get_nowait() == b''.join(after_rekey)
 
             # discord.py processes MLS commits without calling the JSON hook.
             # Simulate only the DAVE engine; use the SDK's real binary dispatch.

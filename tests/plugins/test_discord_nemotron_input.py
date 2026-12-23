@@ -190,7 +190,7 @@ async def test_no_fallback_and_notices_only_for_current_errors(capture, monkeypa
                             lambda _: pytest.fail('Nemotron mode must not call Whisper'))
         if outcome == 'mismatch':
             monkeypatch.setattr(nemotron, '_canonical_digest', lambda _: b'not the streamed PCM')
-        stale = outcome in ('move', 'leave', 'rejoin', 'rekey', 'pause', 'auth-revoked')
+        stale = outcome in ('move', 'leave', 'rejoin', 'pause', 'auth-revoked')
         async with nemotron.ChainedInput(adapter, 7, receiver) as chained, asyncio.timeout(6):
             audio = [bytes(3840)] * 35 if outcome == 'silence' else frames(35)
             push(audio)
@@ -218,8 +218,11 @@ async def test_no_fallback_and_notices_only_for_current_errors(capture, monkeypa
             release.set()
             await chained.commit
             await closed.wait()
-            assert not sink
-            if outcome == 'silence' or stale:
+            if outcome == 'rekey':
+                assert [entry['transcript'] for entry in sink] == ['Late final.']
+            else:
+                assert not sink
+            if outcome in ('silence', 'rekey') or stale:
                 assert not notices
             else:
                 [(text, kwargs)] = notices
