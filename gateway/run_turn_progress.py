@@ -154,6 +154,10 @@ def publish_worker_tool_event(authority, session_id, generation, frame) -> bool:
     return True
 
 
+def _lower_first(text: str) -> str:
+    return text[:1].lower() + text[1:]
+
+
 class GatewayTurnProgressMixin:
 
     def _skip_discord_voice_consult_text_progress(self) -> bool:
@@ -315,7 +319,7 @@ class GatewayTurnProgressMixin:
         if loop is None or loop.is_closed() or not ctx._run_still_current() or self._agent_interrupted():
             return
         from agent.display import build_tool_label
-        note = f"Hermes started a step: {build_tool_label(tool_name, args or {}, max_len=120) or tool_name}"
+        note = f"Hermes is now {_lower_first(build_tool_label(tool_name, args or {}, max_len=120) or f'using {tool_name}')}."
 
         def enqueue():
             if ctx._run_still_current() and not self._agent_interrupted():

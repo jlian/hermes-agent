@@ -24,6 +24,7 @@ RESUMED = ('The connection to you was reset, but Hermes is still working on the 
            '("{request}"). Its progress and result will arrive here. Do not ask the caller to repeat that request.')
 SLASH_IN_VOICE = 'Slash commands are only available in text.'
 CARD_FRESH_SPEECH_SECONDS = 4.0
+QUIET_UPDATE_SECONDS = 8.0  # A tool start after this much silence is spoken, not just noted.
 
 
 class Handoffs:
@@ -225,6 +226,12 @@ class Handoffs:
         if self.bridge.pending_turn is owned:
             self.bridge.pending_turn = None
 
+    def _quiet_for(self, seconds: float) -> bool:
+        session = self.session
+        heard = max(session.last_mouth, session.last_commentary,
+                    session.mic.activity.last_voiced if session.mic is not None else float('-inf'))
+        return session.loop.time() - heard >= seconds
+
     async def flush_updates(self) -> None:
         async with self._update_lock:
             await self._send_updates()
@@ -244,6 +251,8 @@ class Handoffs:
             elif kind == 'reply_snapshot':
                 if sentence := self.reply_stream.snapshot(content):
                     await self.speak(wire, sentence)
+            elif self._quiet_for(QUIET_UPDATE_SECONDS) and not self._card_waiting(owner):
+                await self.speak(wire, content)  # Nobody has heard anything for a while: say the step.
             else:
                 await session.send('session.thinking.append', event_id=session.next_event_id('tool-state'),
                                    delegation_id=wire, content=content)

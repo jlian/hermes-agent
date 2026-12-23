@@ -307,6 +307,32 @@ async def test_running_hermes_turn_survives_provider_reset(capture, monkeypatch,
 
 
 @pytest.mark.asyncio
+async def test_tool_start_is_spoken_only_after_a_quiet_stretch():
+    from collections import deque
+    from plugins.platforms.discord.voice.azure_gpt_live.handoff import Handoffs
+
+    loop = asyncio.get_running_loop()
+    sent = []
+
+    async def send(kind, **fields):
+        sent.append((kind, fields['content']))
+
+    session = SimpleNamespace(loop=loop, running=lambda: True, send=send, trace=lambda *a, **k: None,
+                              next_event_id=lambda prefix: prefix, mic=None,
+                              last_mouth=loop.time() - 30, last_commentary=loop.time() - 30)
+    turn = ('g', 'Check the Pi', loop.create_future())
+    bridge = SimpleNamespace(owner=42, pending_turn=turn, _turn_updates=deque(), approval_card=None,
+                             clarify_card=None, _capture_generation=lambda: 'g', _speaker_allowed=lambda _: True)
+    handoffs = Handoffs(bridge, session)
+    handoffs.active_turn, handoffs.active_delegation = turn, 'd-1'
+    bridge._turn_updates.extend([(turn, 'thinking', 'Hermes is now running uptime.'),
+                                 (turn, 'thinking', 'Hermes is now reading x.md.')])
+    await handoffs.flush_updates()
+    assert sent == [('session.commentary.append', 'Hermes is now running uptime.'),
+                    ('session.thinking.append', 'Hermes is now reading x.md.')]
+
+
+@pytest.mark.asyncio
 async def test_dead_foundry_listener_disconnects_its_call(capture):
     from unittest.mock import AsyncMock
 
