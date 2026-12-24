@@ -3954,6 +3954,10 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         from gateway.platforms.base_auto_tts import synthesize_auto_tts
         return await synthesize_auto_tts(self, text_content, source, build_auto_tts_output_path)
 
+    async def _report_voice_reply(self, source: SessionSource, error: str | None) -> None:
+        from gateway.platforms.base_auto_tts import report_voice_reply
+        await report_voice_reply(self, source, error)
+
     def _wants_auto_tts(self, event: MessageEvent, session_key: str, interrupt_event: asyncio.Event,
                         text_content: str, media_files: list) -> bool:
         """Auto-TTS on voice input (voice-first), gated by /voice or voice.auto_tts; skipped when streaming
@@ -4291,15 +4295,17 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 # Final content gets notify=True; typing metadata stays unmarked (thread-strict).
                 _final_thread_metadata = _mark_notify_metadata(_thread_metadata)
                 _tts_paths, _tts_requested_path = [], None
+                voice_event = event._queued_voice_reply_event or event
                 if self._wants_auto_tts(
-                        event, session_key, interrupt_event, text_content, media_files):
-                    _tts_paths, _tts_requested_path = await self._synthesize_auto_tts(text_content, event.source)
+                        voice_event, session_key, interrupt_event, text_content, media_files):
+                    _tts_paths, _tts_requested_path = await self._synthesize_auto_tts(
+                        text_content, voice_event.source)
                 # TTS plays before text; generated files are removed afterwards.
                 _tts_caption_delivered = False
                 for _tts_index, _tts_path in enumerate(_tts_paths):
                     try:
                         _tts_caption_delivered |= await self._play_tts_file(
-                            event, text_content, _tts_path, _tts_index == 0, _final_thread_metadata,
+                            voice_event, text_content, _tts_path, _tts_index == 0, _final_thread_metadata,
                             _record_delivery)
                     finally:
                         with contextlib.suppress(OSError):

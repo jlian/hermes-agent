@@ -494,8 +494,10 @@ class TestVoiceChannelCommands:
         result = await runner._handle_voice_channel_join(event)
         assert "General" in result
         assert runner._voice_mode["discord:123"] == "all"
-        assert mock_adapter._voice_sources[111]["chat_id"] == "123"
-        assert mock_adapter._voice_sources[111]["chat_type"] == "group"
+        mock_adapter.join_voice_channel.assert_awaited_once()
+        call = mock_adapter.join_voice_channel.await_args
+        assert call and call.kwargs["text_channel_id"] == 123
+        assert call.kwargs["source"]["chat_type"] == "group"
 
     @pytest.mark.asyncio
     async def test_join_announces_active_voice_pipeline(self, runner):
@@ -519,6 +521,187 @@ class TestVoiceChannelCommands:
         mock_adapter.voice_realtime_session = MagicMock(return_value=None)
         result = await runner._handle_voice_channel_join(event)
         assert "classic transcription" in result
+
+    @pytest.mark.asyncio
+    async def test_azure_gpt_live_join_discloses_cloud_and_caption_destination(self, runner):
+        adapter = AsyncMock()
+        adapter.config.extra = {"azure_gpt_live": {"enabled": True}}
+        channel = MagicMock(name="private channel")
+        channel.name = "Private"
+        adapter.get_user_voice_channel = AsyncMock(return_value=channel)
+        adapter.join_voice_channel = AsyncMock(return_value=True)
+        from gateway.config import Platform
+
+        event = self._make_discord_event("/voice join")
+        event.source.platform = Platform.DISCORD
+        runner.adapters[event.source.platform] = adapter
+        result = await runner._handle_voice_command(event)
+        assert result.startswith("Joined voice channel **Private**.\n")
+        assert "audio and recent chat text to Azure" in result and result.count("/voice leave") == 1
+        call = adapter.join_voice_channel.await_args
+        assert call and call.kwargs["azure_gpt_live"] is True
+        assert runner._voice_mode["discord:123"] == "voice_only"
+
+    @pytest.mark.asyncio
+    async def test_foundry_consult_uses_bound_thread_and_returns_only_to_live_call(self, runner, monkeypatch, tmp_path):
+        import asyncio
+        from dataclasses import replace
+        from gateway.config import GatewayConfig, Platform
+        from gateway.run_turn_runner import TurnRunner
+        from gateway.session import SessionStore
+        from gateway.session_authority import AuthorityRefusal
+        from gateway.session_envelope import prepare_native, restore_native
+        from gateway.turn_context import TurnContext
+
+        runner.config = GatewayConfig()
+        runner.session_store = SessionStore(tmp_path / 'sessions', runner.config)
+        source = SessionSource(platform=Platform.DISCORD, chat_type="thread", chat_id="123",
+                               thread_id="123", guild_id="111", user_id="42")
+        adapter = _unbound_voice_adapter()
+        adapter._voice_sources[111] = source.to_dict()
+        adapter._owner_profile = None
+        adapter._guild_channel_labels = MagicMock(return_value=None)
+        adapter._refresh_live_gates = MagicMock()
+        adapter._resolve_channel_prompt = MagicMock(return_value=None)
+        adapter._resolve_channel_skills = MagicMock(return_value=None)
+        adapter.voice_call_generation = MagicMock(return_value="one-call")
+        adapter._foundry_turn_update = MagicMock()
+        adapter._streaming_tts_turn_completed = MagicMock(return_value=False)
+        bridge = SimpleNamespace(complete_turn=MagicMock(), recent_voice_context=MagicMock(return_value='Caller: Blue bicycle.'))
+        adapter._voice_receivers = {111: SimpleNamespace(_foundry_input=bridge)}
+        runner.adapters[Platform.DISCORD] = adapter
+        monkeypatch.setattr(runner, "_delivery_adapter_for", lambda _: adapter)
+        monkeypatch.setattr(runner, "_send_voice_reply", AsyncMock())
+        await runner._handle_voice_channel_input(111, 42, "What did we decide?", adapter=adapter,
+                                                 consult=True, call_generation="one-call")
+        assert adapter.handle_message.await_count == 1
+        event = adapter.handle_message.await_args.args[0]
+        bridge.recent_voice_context.assert_called_once_with(42, 'one-call', 'What did we decide?')
+        assert runner._session_key_for_source(event.source) == runner._session_key_for_source(source)
+        assert not event.voice_text_mirror and not event.allow_gateway_control
+        payload = await prepare_native(runner, event)
+        assert payload['native_text_v1']['route'] == runner._session_key_for_source(source)
+        for change in ({'voice_consult': False}, {'allow_gateway_control': True}):
+            with pytest.raises(AuthorityRefusal) as refusal:
+                await prepare_native(runner, replace(event, **change))
+            assert refusal.value.field == '_voice_call_generation'
+        event = restore_native(payload, runner)
+        assert event.raw_message is None and event.voice_consult and not event.allow_gateway_control
+        assert event.channel_context == 'Caller: Blue bicycle.' and event.text == 'What did we decide?'
+        ctx = TurnContext(source=event.source, _loop_for_step=asyncio.get_running_loop())
+        runner._voice_consult_mark_turn(ctx, event.message_type, call_event=event)
+        assert not ctx.voice_turn and ctx.voice_consult_turn and ctx.voice_consult_silent
+        consumer, deltas, interim, wants_interim = TurnRunner(runner, ctx)._setup_stream_consumer('discord')
+        assert consumer is None and deltas is None and wants_interim
+        await asyncio.to_thread(interim, '<think>Private reasoning</think>I can check that.', already_streamed=False)
+        adapter._foundry_turn_update.assert_called_once_with(event, 'commentary', 'I can check that.')
+        adapter.send.assert_not_awaited()
+        typed = SimpleNamespace(voice_turn=False, voice_consult_turn=False)
+        runner._voice_consult_mark_turn(typed, event.message_type)
+        assert not typed.voice_turn and not typed.voice_consult_turn
+        agent = SimpleNamespace(steer=MagicMock(return_value=True))
+        active = SimpleNamespace(agent=agent, running_event=lambda: event)
+        monkeypatch.setattr(runner, '_peek_session_state', lambda _: SimpleNamespace(turn=active))
+        correction = 'Actually, give me the short version.'
+        assert runner._steer_foundry_turn(111, 42, 'one-call', event.text, correction, adapter=adapter)
+        assert correction in agent.steer.call_args.args[0]
+        history = [{'role': 'assistant', 'content': 'We chose Discord.'}]
+        agent._session_messages = history
+        classify = MagicMock(side_effect=AssertionError('Voice routing must not call a classifier.'))
+        answer = MagicMock(return_value='It means a software release.')
+        monkeypatch.setattr('agent.oneshot.run_oneshot', classify)
+        monkeypatch.setattr('agent.side_question.answer_side_question', answer)
+        agent._current_main_runtime = lambda: {'model': 'model', 'api_key': 'test'}
+        adapter.platform = Platform.DISCORD
+        runner._bind_voice_input_callback(adapter)
+        route = adapter._foundry_followup_callback
+        question = 'What does that acronym stand for?'
+        async def followup(text=f'BY THE WAY, {question}', current=lambda: True):
+            return await route(111, 42, 'one-call', event.text, text, is_current=current)
+
+        assert await followup() == 'It means a software release.'
+        assert answer.call_args.args == (question, history)
+        assert answer.call_args.args[1] is not history
+        assert answer.call_args.kwargs['parent_agent'] is agent
+        adapter.handle_message.assert_awaited_once()
+        assert agent.steer.call_count == 1
+        assert await followup('/stop') is None
+        assert 'say the full change' in await followup('Yes, please.')
+        assert '?' in await followup('By the way.')
+        assert await followup('By the way, /stop') is None
+        assert answer.call_count == agent.steer.call_count == 1
+        correction_with_filler = 'Make the Discord answer more concise, by the way.'
+        assert 'passed that' in await followup(correction_with_filler)
+        assert correction_with_filler in agent.steer.call_args.args[0]
+        assert await followup(current=lambda: False) is None
+        adapter._voice_text_channels[111] = 999
+        assert await followup() is None
+        adapter._voice_text_channels[111] = 123
+        assert answer.call_count == 1
+        answer.return_value = ''
+        assert 'without tools' in await followup(f'By the way {question}')
+        assert agent.steer.call_count == 2
+        answer.return_value = 'See https://example.invalid/invite?token=synthetic-secret'
+        assert 'synthetic-secret' not in await followup()
+        answer.side_effect = lambda *a, **k: (setattr(adapter.voice_call_generation, 'return_value', 'new-call') or 'Stale')
+        assert await followup() is None
+        classify.assert_not_called()
+        adapter.voice_call_generation.return_value = 'one-call'
+        for change in ({'voice_consult': False}, {'allow_gateway_control': True},
+                       {'_voice_call_generation': 'old-call'}, {'text': 'A different request'}):
+            active.running_event = lambda: replace(event, **change)
+            assert not runner._steer_foundry_turn(111, 42, 'one-call', event.text, correction, adapter=adapter)
+            assert await followup() is None
+        assert agent.steer.call_count == 2
+        response = "We decided to keep Discord."
+
+        async def finish(result=None):
+            return await runner._hmwa_deliver_turn_response(
+                event, event.source, SimpleNamespace(session_id="test"), "test", 1, result or {}, [], response, "", False,
+            )
+
+        assert await finish() is None
+        bridge.complete_turn.assert_called_once_with(42, "one-call", event.text, response, interrupted=False)
+        # The standard busy redirect folds a second literal voice consult into the first
+        # agent turn. Delivery still has the opener but must identify the replacement.
+        bridge.complete_turn.reset_mock()
+        agent.redirect = MagicMock(return_value=True)
+        key = runner._session_key_for_source(event.source)
+        turn = runner._session_state(key).turn
+        turn.agent, turn.event = agent, event
+        replacement = replace(event, text='What model is this?')
+        assert runner._redirect_active_turn(agent, replacement.text, key, replacement)
+        assert await finish() is None
+        bridge.complete_turn.assert_called_once_with(42, "one-call", replacement.text, response, interrupted=False)
+        adapter.voice_call_generation.return_value = "replacement-call"
+        assert await finish() is None
+        assert bridge.complete_turn.call_count == 1
+        assert await finish({'failed': True}) == response
+        assert event.voice_text_mirror  # Native terminal failures still posted by the adapter.
+        runner._send_voice_reply.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("command,platform_name,extra,expected", [
+        ("join", "DISCORD", {}, False),
+        ("join", "DISCORD", {"azure_gpt_live": {"enabled": False}}, False),
+        ("join", "DISCORD", {"azure_gpt_live": {"enabled": True}}, True),
+        ("channel", "DISCORD", {"azure_gpt_live": {"enabled": True}}, True),
+        ("join", "TELEGRAM", {"azure_gpt_live": {"enabled": True}}, False),
+    ])
+    async def test_regular_join_routes_foundry_on_discord_only(
+        self, runner, monkeypatch, command, platform_name, extra, expected,
+    ):
+        from gateway.config import Platform
+
+        event = self._make_discord_event(f"/voice {command}")
+        event.source.platform = getattr(Platform, platform_name)
+        adapter = AsyncMock()
+        adapter.config.extra = extra
+        runner.adapters[event.source.platform] = adapter
+        join = AsyncMock(return_value="joined")
+        monkeypatch.setattr(runner, "_handle_voice_channel_join", join)
+        assert await runner._handle_voice_command(event) == "joined"
+        join.assert_awaited_once_with(event, **({"azure_gpt_live": True} if expected else {}))
 
 
     @pytest.mark.asyncio
@@ -750,6 +933,8 @@ class TestDiscordVoiceChannelMethods:
         adapter.config = config
         adapter._client = MagicMock()
         adapter._voice_clients = {}
+        adapter._voice_call_generations = {}
+        adapter._voice_moving = set()
         adapter._voice_locks = {}
         adapter._voice_text_channels = {}
         adapter._voice_sources = {}
@@ -763,14 +948,16 @@ class TestDiscordVoiceChannelMethods:
 
 
     @pytest.mark.asyncio
-    async def test_leave_voice_channel_processes_pending_audio_before_disconnect(self):
-        """Recent speech is transcribed before the voice connection is torn down."""
+    async def test_leave_voice_channel_revokes_call_before_disconnect(self):
+        """Neither buffered speech nor an in-flight reply survives leave."""
         adapter = self._make_adapter()
         events = []
         mock_vc = MagicMock()
         mock_vc.is_connected.return_value = True
 
-        async def disconnect():
+        async def disconnect(*, force):
+            assert force is True
+            assert adapter.voice_call_generation(111) is None
             events.append("disconnect")
 
         mock_vc.disconnect = disconnect
@@ -790,8 +977,7 @@ class TestDiscordVoiceChannelMethods:
 
         await adapter.leave_voice_channel(111)
 
-        assert events == ["flush", "stop", "process", "disconnect"]
-        adapter._is_allowed_user.assert_called_once_with("42", guild=adapter._client.get_guild(111), is_dm=False)
+        assert events == ["stop", "disconnect"]
 
 
     @pytest.mark.asyncio
@@ -896,6 +1082,8 @@ class TestDiscordVoiceChannelMethods:
         callback = AsyncMock()
         adapter._voice_input_callback = callback
         adapter._allowed_user_ids = set()
+        adapter._voice_clients[111] = SimpleNamespace(is_connected=lambda: True)
+        generation = adapter.voice_call_generation(111)
 
         pcm_data = b"\x00" * 96000
 
@@ -903,9 +1091,9 @@ class TestDiscordVoiceChannelMethods:
              patch("speech.transcription.transcriber.transcribe_audio",
                    return_value={"success": True, "transcript": "Hello"}), \
              patch("speech.voice_mode_transcript.is_whisper_hallucination", return_value=False):
-            await adapter._process_voice_input(111, 42, pcm_data, None)
+            await adapter._process_voice_input(111, 42, pcm_data, generation)
 
-        callback.assert_called_once_with(guild_id=111, user_id=42, transcript="Hello")
+        callback.assert_awaited_once_with(guild_id=111, user_id=42, transcript="Hello", call_generation=generation)
 
 
 # =====================================================================
@@ -1147,6 +1335,7 @@ class TestVoiceTimeoutCleansRunnerState:
     async def test_timeout_calls_disconnect_callback(self, adapter):
         """_voice_timeout_handler calls _on_voice_disconnect with chat_id."""
         callback_calls = []
+        adapter._voice_call_generations = {}
         adapter._on_voice_disconnect = lambda chat_id: callback_calls.append(chat_id)
 
         # Set up state as if we're in a voice channel
@@ -1203,6 +1392,8 @@ class TestPlaybackTimeout:
         """When done event is never set, playback times out gracefully."""
         from plugins.platforms.discord.adapter import DiscordAdapter
         adapter = self._make_discord_adapter()
+        adapter._voice_call_generations = {}
+        adapter._voice_moving = set()
 
         mock_vc = MagicMock()
         mock_vc.is_connected.return_value = True
@@ -1220,7 +1411,7 @@ class TestPlaybackTimeout:
             with patch("discord.FFmpegPCMAudio"), \
                  patch("discord.PCMVolumeTransformer", side_effect=lambda s, **kw: s):
                 result = await adapter.play_in_voice_channel(111, "/tmp/test.mp3")
-            assert result is True
+            assert result is False
             # vc.stop() should have been called due to timeout
             mock_vc.stop.assert_called()
         finally:
@@ -1783,3 +1974,37 @@ class TestPcmToWav:
             assert w.getframerate() == 16000
             # 48kHz -> 16kHz is a 3x decimation of a 1s clip.
             assert w.getnframes() == 16000
+
+
+@pytest.mark.asyncio
+async def test_foundry_followup_reads_profile_scope_off_the_loop(tmp_path, monkeypatch):
+    """Authorizing a spoken steer binds the caller's profile scope; its file reads must not stall the call."""
+    from gateway.run import _profile_runtime_scope
+    from terminal_backends import terminal_scope
+
+    home = tmp_path / "profiles" / "beta"
+    home.mkdir(parents=True)
+    (home / "config.yaml").write_text("terminal:\n  env: local\n", encoding="utf-8")
+    loop_thread, build_threads, lookups = threading.get_ident(), [], []
+    monkeypatch.setattr(terminal_scope, "build_profile_terminal_scope",
+                        lambda *_a, **_k: build_threads.append(threading.get_ident()) or {"TERMINAL_ENV": "local"})
+    runner = _make_runner(tmp_path)
+    agent = SimpleNamespace(steer=MagicMock(return_value=True))
+    target = (SimpleNamespace(), SimpleNamespace(), agent)
+
+    def running_turn(*_args, **_kwargs):
+        lookups.append(1)
+        with _profile_runtime_scope(home):  # what _authorize_voice_capture binds
+            return target
+
+    monkeypatch.setattr(runner, "_voice_channel_source", lambda *_a: SimpleNamespace())
+    monkeypatch.setattr(runner, "_authorization_home_for_source", lambda _s: home)
+    monkeypatch.setattr(runner, "_resolve_profile_home_for_source", lambda _s: home)
+    monkeypatch.setattr(runner, "_foundry_running_turn", running_turn)
+    monkeypatch.setattr(runner, "_steer_text_with_origin", lambda text, _event: text)
+    monkeypatch.setattr(runner, "_steer_running_agent", lambda agent, text: agent.steer(text))
+    reply = await runner._route_foundry_followup(111, 42, "one-call", "request", "Make it shorter.",
+                                                 adapter=SimpleNamespace(), is_current=lambda: True)
+    assert "passed that" in reply
+    assert build_threads and loop_thread not in build_threads
+    assert len(lookups) == 1

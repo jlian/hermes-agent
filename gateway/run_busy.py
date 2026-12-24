@@ -1044,6 +1044,9 @@ class GatewayBusySessionMixin:
             running.clear_turn_origin()  # a person's input joined it: no longer only a Hermes wake's
         if running is not None and running is not event:
             running.absorb_turn_input(event)
+            if (event.source.platform is Platform.DISCORD and event.voice_consult
+                    and not event.allow_gateway_control and isinstance(event._voice_call_generation, str)):
+                running._folded_voice_reply_event = event
         if turn.event is not None and turn.event is not event:
             turn.event.absorb_reply_expected(event)
             if turn.ctx is not None:
@@ -1159,6 +1162,8 @@ class GatewayBusySessionMixin:
             logger.debug("Failed to send busy-ack: %s", e)
 
     async def _handle_active_session_busy_message(self, event: MessageEvent, session_key: str) -> bool:
+        if self._chained_voice_event_is_stale(event):
+            return True  # handled: do not fall through to the adapter's pending slot
         # Gateway wakes have no external user identity. Admit them before auth/drain/approval
         # handling, without merging their text into an already queued human message.
         if event.internal and event.allow_gateway_control:
@@ -1201,6 +1206,8 @@ class GatewayBusySessionMixin:
         if _skill:
             if _skill_reply:
                 await self._send_busy_reply(event, adapter, _skill_reply)
+            return True
+        if self._chained_voice_event_is_stale(event):
             return True
         # Internal synthetic events (delegation / background completions) must never interrupt or
         # steer; they surface as a NEW turn when idle. Plugin events carry untrusted payload text, so

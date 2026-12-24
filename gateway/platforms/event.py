@@ -159,6 +159,13 @@ class MessageEvent:
     # The voice model spoke the reply (its own summary): adapters neither read it aloud again
     # (classic auto-TTS would talk over that summary) nor post it unless mirrored.
     voice_reply_consumed: bool = False
+    # A chained voice utterance belongs to one Discord call, even across native admission.
+    _voice_call_generation: Optional[str] = field(default=None, kw_only=True, repr=False, compare=False)
+    # A queued in-band chain brackets delivery with the opener for cleanup; its terminal
+    # reply uses its own event for voice policy and playback, never the opener's call.
+    _queued_voice_reply_event: Optional["MessageEvent"] = field(default=None, init=False, repr=False, compare=False)
+    # A live consult folded into this running turn owns the spoken result.
+    _folded_voice_reply_event: Optional["MessageEvent"] = field(default=None, init=False, repr=False, compare=False)
 
     # Process-local admission receipt, never routing metadata or execution acknowledgement.
     _gateway_accepted: bool = field(default=False, init=False, repr=False, compare=False)

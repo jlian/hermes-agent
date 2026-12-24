@@ -757,13 +757,13 @@ class GatewayTurnPersistenceMixin:
 
     async def _deliver_turn_response_then_limit_offer(
         self, event, source, session_entry, session_key, run_generation,
-        agent_result, agent_messages, response, footer_line, intentional_silence,
+        agent_result, agent_messages, response, footer_line, intentional_silence, *, voice_response=None,
     ):
         """``_hmwa_deliver_turn_response``, then, for a usage-window refusal, the limit offer: the limit
         sentence is the reply, and the button follows it once it lands."""
         delivered = await self._hmwa_deliver_turn_response(
             event, source, session_entry, session_key, run_generation,
-            agent_result, agent_messages, response, footer_line, intentional_silence,
+            agent_result, agent_messages, response, footer_line, intentional_silence, voice_response=voice_response,
         )
         if (delivered or agent_result.get("already_sent")) and not intentional_silence:
             self._note_bot_reply(source)
@@ -816,9 +816,25 @@ class GatewayTurnPersistenceMixin:
                                                 self._event_thread_metadata(event, event.source))
             paused.add(typing_pause_key(source.chat_id, metadata))
 
+    def _complete_foundry_voice_turn(self, adapter, event, response, agent_result):
+        """Return the un-decorated result only to its still-current voice call."""
+        from agent.history_commentary import visible_commentary
+
+        guild_id = self._get_guild_id(event)
+        receiver = getattr(adapter, '_voice_receivers', {}).get(guild_id)
+        bridge = getattr(receiver, '_foundry_input', None)
+        user_id = str(event.source.user_id or '')
+        if bridge is not None and user_id.isdecimal() and self._voice_event_is_current(event, adapter):
+            try:
+                bridge.complete_turn(int(user_id), event._voice_call_generation, event.text,
+                                     visible_commentary(str(response or '')),
+                                     interrupted=bool(agent_result.get('interrupted')))
+            except Exception as exc:
+                logger.warning('Foundry voice result not delivered (%s)', type(exc).__name__)
+
     async def _hmwa_deliver_turn_response(
         self, event, source, session_entry, session_key, run_generation,
-        agent_result, agent_messages, response, _footer_line, _intentional_silence,
+        agent_result, agent_messages, response, _footer_line, _intentional_silence, *, voice_response=None,
     ):
         """Final delivery decisions: intentional silence, voice reply, streamed-turn media/footer.
         Returns the text for the adapter to send, or ``None`` when already delivered."""
@@ -830,36 +846,61 @@ class GatewayTurnPersistenceMixin:
             response = ""
 
         adapter = self._delivery_adapter_for(source)
+        voice_event = getattr(event, "_queued_voice_reply_event", None)
+        if not isinstance(voice_event, MessageEvent):
+            voice_event = event
+        mirror = voice_event.voice_text_mirror
+        if voice_event._folded_voice_reply_event is not None:
+            voice_event = voice_event._folded_voice_reply_event
         # Realtime supervisor consult: hand the result back to the voice model (it speaks its
         # own summary) instead of TTS-ing the reply.
         _rt_consumed = False
-        _rt_controller = self._voice_realtime_controller_for_event(event)  # ty: ignore[missing-attribute]
+        foundry_consult = (voice_event.source.platform is Platform.DISCORD and voice_event.voice_consult
+                           and isinstance(voice_event._voice_call_generation, str))
+        if foundry_consult:
+            spoken = response if voice_response is None else voice_response
+            self._complete_foundry_voice_turn(adapter, voice_event, '' if _intentional_silence else spoken, agent_result)
+            # A folded typed request still owns a text reply, and native failures must stay visible.
+            # Otherwise this is an audio-only handoff, even after the caller hangs up.
+            event.voice_reply_consumed = voice_event.voice_reply_consumed = True
+            event.voice_text_mirror = bool(mirror or agent_result.get('failed'))
+            if not event.voice_text_mirror:
+                return None
+            if not mirror and agent_result.get('partial'):
+                return self._hmwa_failed_turn_notice(agent_result)
+            if not agent_result.get('already_sent') or agent_result.get('failed'):
+                return response
+        _rt_controller = None if foundry_consult else self._voice_realtime_controller_for_event(voice_event)  # ty: ignore[missing-attribute]
         if _rt_controller is not None:
             try:
                 # A steer interrupts the running consult turn; when the steered follow-up is
                 # drained in-band, ``agent_result`` is the follow-up's (not interrupted) while
                 # ``event.text`` is still the original task — the controller matches both.
                 _rt_consumed = _rt_controller.on_turn_complete(
-                    event.text, response, interrupted=bool(agent_result.get("interrupted")))
+                    voice_event.text, response, interrupted=bool(agent_result.get("interrupted")))
             except Exception:
                 logger.warning("realtime consult completion failed", exc_info=True)
         if _rt_consumed:
             # The voice model spoke its own summary. The adapter's auto-TTS would read the full
             # reply OVER it (classic playback can't be interrupted by voice), and the text posts
             # to the bound channel only when mirrored.
-            event.voice_reply_consumed = True
+            event.voice_reply_consumed = voice_event.voice_reply_consumed = True
             if self._voice_discord_text_mirror(_rt_controller):  # ty: ignore[missing-attribute]
-                event.voice_text_mirror = True
+                event.voice_text_mirror = voice_event.voice_text_mirror = True
             logger.info("[%s] consult reply handed to the realtime voice model (%d chars, text mirror %s)",
                         source.platform.value, len(response or ""), event.voice_text_mirror)
         # Auto voice reply (TTS audio before the text) unless streaming TTS already delivered audio.
         _streaming_tts_done = adapter is not None and bool(
             getattr(adapter, "_streaming_tts_turn_completed", lambda *_a, **_k: False)(session_key, run_generation)
         )
-        if not _rt_consumed and not _streaming_tts_done and self._should_send_voice_reply(
-            event, response, agent_messages, already_sent=bool(agent_result.get("already_sent")),
+        if not foundry_consult and not _rt_consumed and not _streaming_tts_done and self._should_send_voice_reply(
+            voice_event, response, agent_messages, already_sent=bool(agent_result.get("already_sent")),
         ):
-            await self._send_voice_reply(event, response)
+            if isinstance(getattr(voice_event, "_voice_call_generation", None), str):
+                await self._send_voice_reply(voice_event, response,
+                                             turn_current=self._run_still_current_fn(session_key, run_generation))
+            else:
+                await self._send_voice_reply(voice_event, response)
 
         # Streamed responses still need MEDIA: files delivered (chunks carry the tags verbatim). Never
         # skip when the agent failed: the error text is new content streaming didn't show.

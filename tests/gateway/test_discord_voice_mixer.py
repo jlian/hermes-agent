@@ -36,6 +36,21 @@ import voice_mixer as vm
 
 class TestVoiceMixerCore:
 
+    def test_reserved_speech_is_plain_pcm_and_stops_when_the_call_is_revoked(self):
+        mx = vm.VoiceMixer()
+        handed = []
+        current = [True]
+        child = mx.create_committed_speech(gain=1, on_packet=lambda begin, end: handed.append(end))
+        assert mx.reserve_speech_stream(child, lambda: current[0])
+        child.feed(b'\x00\x20' * vm.FRAME_SIZE)
+        frame = mx.read()
+        # Plain PCM goes straight to discord.py's sender; nothing waits on the gateway loop.
+        assert frame.strip(b'\0')
+        assert handed == [vm.FRAME_SIZE]
+        current[0] = False
+        assert mx.read() == vm.SILENCE_FRAME
+        assert child.buffered_bytes == 0
+
     def test_empty_mixer_returns_silence_frames(self):
         mx = vm.VoiceMixer()
         for _ in range(5):
@@ -73,6 +88,8 @@ def _make_adapter(fx_cfg=None):
     adapter.config = config
     adapter._client = MagicMock()
     adapter._voice_clients = {}
+    adapter._voice_call_generations = {}
+    adapter._voice_moving = set()
     adapter._voice_locks = {}
     adapter._voice_text_channels = {}
     adapter._voice_sources = {}
@@ -186,7 +203,7 @@ class TestPlayInVoiceChannelMixerPath:
 
         fake_pcm = b"\x00" * vm.FRAME_SIZE
         with patch.object(vm, "decode_to_pcm", return_value=fake_pcm):
-            assert await adapter.play_in_voice_channel(111, "x.mp3") is True
+            assert await adapter.play_in_voice_channel(111, "x.mp3") is False
 
         receiver.pause.assert_called_once()
         receiver.resume.assert_called_once()

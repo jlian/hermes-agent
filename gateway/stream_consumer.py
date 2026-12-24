@@ -125,7 +125,9 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         on_new_message: Optional[callable] = None,
         on_before_finalize: Optional[Callable[[], Any]] = None,
         initial_reply_to_id: Optional[str] = None,
-        run_still_current: Optional[Callable[[], bool]] = None):
+        run_still_current: Optional[Callable[[], bool]] = None,
+        on_commentary_delivered: Optional[Callable[[str], None]] = None,
+        on_reply_snapshot: Optional[Callable[[str, bool], None]] = None):
         self.adapter = adapter
         self.chat_id = chat_id
         self.cfg = config or StreamConsumerConfig()
@@ -134,6 +136,8 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         # tool-progress bubble goes BELOW it); on_before_finalize once (pause typing).
         self._on_new_message = on_new_message
         self._on_before_finalize = on_before_finalize
+        self._on_commentary_delivered = on_commentary_delivered
+        self._on_reply_snapshot = on_reply_snapshot
         self._initial_reply_to_id = initial_reply_to_id
         self._turn_id = str(uuid.uuid4())  # keys send_stream_frame() per concurrent consumer
         # Returns False after /new or /stop; run() then abandons the stream.
@@ -828,9 +832,9 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
             # platform-limit check (_len_fn is for overflow).  It must not
             # override an active flood backoff: while a refusal is being
             # waited out, only the (server-requested) interval may fire an edit.
-            should_edit = bool((elapsed >= self._current_edit_interval and self._accumulated)
-                               or (len(self._accumulated) >= self.cfg.buffer_threshold
-                                   and not self._flood_strikes))
+            from gateway.stream_edit import edit_due
+            should_edit = edit_due(elapsed, len(self._accumulated), self._current_edit_interval,
+                                   self.cfg.buffer_threshold, backing_off=bool(self._flood_strikes))
         # Defer mid-stream edits while the buffer could still resolve to a silence
         # marker ("NO"→"NO_REPLY"), or a reply's last line could still become a trailing one
         # ("answer\n\nNO"); got_done always resolves the buffer.
@@ -995,6 +999,19 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         tick.update_visible = await self._send_or_edit(
             display_text, finalize=tick.got_done or tick.got_segment_break,
             is_turn_final=tick.got_done, redacted=True)
+        if self._on_reply_snapshot and self._run_still_current():
+            try:
+                if tick.got_segment_break:
+                    self._on_reply_snapshot('', True)
+                elif (tick.is_interim and tick.update_visible and self._message_id is not None
+                      and str(self._message_id).isdecimal() and not self._preview_uncertain):
+                    sent = self._last_sent_text or ''
+                    if self.cfg.cursor and sent.endswith(self.cfg.cursor):
+                        sent = sent[:-len(self.cfg.cursor)]
+                    if sent:
+                        self._on_reply_snapshot(sent, False)
+            except Exception:
+                logger.debug('Reply snapshot relay failed', exc_info=True)
         self._last_edit_time = time.monotonic()
         # Lines stay in _tool_progress_lines for the next compose.
         self._tool_progress_active = False

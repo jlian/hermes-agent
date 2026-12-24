@@ -188,10 +188,13 @@ class TestWebsocketHookTrigger:
     def test_op24_refreshes_credentials(self):
         conn = _make_conn(dave_session=None)
         receiver, hook = self._install_and_get_hook(conn)
+        receiver.chained_input = True
+        receiver.map_ssrc(77, 5)
         late_session = MagicMock(name="DaveSession")
         conn.dave_session = late_session
         asyncio.run(hook(None, {"op": 24, "d": {"epoch": 1}}))
         assert receiver._dave_session is late_session
+        assert receiver._ssrc_to_user[77] == 5
 
     def test_op5_still_maps_and_does_not_refresh(self):
         conn = _make_conn(secret_key=KEY_A)
@@ -200,6 +203,33 @@ class TestWebsocketHookTrigger:
         asyncio.run(hook(None, {"op": 5, "d": {"ssrc": 77, "user_id": 5}}))
         assert receiver._ssrc_to_user[77] == 5
         assert receiver._secret_key == KEY_A
+
+    def test_resume_keeps_speaking_map_but_ready_starts_a_new_session(self):
+        conn = _make_conn()
+        receiver, hook = self._install_and_get_hook(conn)
+        receiver.chained_input = True
+        receiver._ssrc_to_user[77] = 5
+        conn.ws = object()
+
+        receiver._sync_capture_epoch()
+        asyncio.run(hook(conn.ws, {"op": 9, "d": None}))
+        assert receiver._ssrc_to_user[77] == 5
+
+        asyncio.run(hook(conn.ws, {"op": 2, "d": {"ssrc": 999}}))
+        assert not receiver._ssrc_to_user
+
+    def test_client_disconnect_only_discards_departed_speaker(self):
+        conn = _make_conn()
+        receiver, hook = self._install_and_get_hook(conn)
+        receiver.chained_input = True
+        receiver._ssrc_to_user.update({77: 5, 78: 6})
+        receiver._buffers[77].extend(b"departed")
+        receiver._buffers[78].extend(b"still here")
+
+        asyncio.run(hook(None, {"op": 13, "d": {"user_id": "5"}}))
+
+        assert 77 not in receiver._ssrc_to_user and 77 not in receiver._buffers
+        assert receiver._ssrc_to_user[78] == 6 and receiver._buffers[78] == b"still here"
 
     def test_original_hook_still_called(self):
         conn = _make_conn()

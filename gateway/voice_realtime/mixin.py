@@ -156,6 +156,8 @@ class GatewayVoiceRealtimeMixin:
             return None
         if event.message_type != MessageType.VOICE and not event.voice_consult:
             return None
+        if isinstance(getattr(event, "_voice_call_generation", None), str):
+            return None  # a chained reply never becomes a later supervisor call's consult
         guild_id = self._get_guild_id(event)  # ty: ignore[missing-attribute]
         if not guild_id:
             return None
@@ -212,16 +214,30 @@ class GatewayVoiceRealtimeMixin:
         session_for = getattr(adapter, "voice_realtime_session", None)
         return callable(session_for) and session_for(guild_id) is not None
 
-    def _voice_consult_mark_turn(self, turn_ctx, message_type) -> None:
-        """Decide once, at turn start, whether this turn is a running Grok Voice hand-off.
+    def _voice_consult_mark_turn(self, turn_ctx, message_type, *, call_event=None) -> None:
+        """Decide once, at turn start, whether this turn is a realtime voice hand-off.
 
         The voice speaks for that turn (its acknowledgement and Hermes' answer): every classic TTS
         path stays silent, including streaming TTS, which starts before the turn completes; and
         unless mirrored, no stream, commentary or tool progress posts to the bound text channel.
         Decided per turn (the controller's own task), never from the guild's ``consult_active``:
         a typed turn running beside a hand-off keeps its text. Resolves the guild through the
-        adapter's text-channel binding since ``_run_agent_inner`` has no event object.
+        adapter's text-channel binding for Grok; Foundry carries a fenced consult event.
         """
+        if (call_event is not None and call_event.source.platform is Platform.DISCORD
+                and call_event.voice_consult and isinstance(call_event._voice_call_generation, str)):
+            # Foundry arrives as literal TEXT and uses the ordinary session model.
+            turn_ctx.voice_consult_turn = True
+            turn_ctx.voice_consult_silent = not call_event.voice_text_mirror
+            adapter = self._delivery_adapter_for(call_event.source)
+            relay = getattr(adapter, '_foundry_turn_update', None)
+            if callable(relay) and not call_event.allow_gateway_control:
+                turn_ctx.foundry_call_event = call_event
+                turn_ctx.foundry_update = lambda kind, text: relay(call_event, kind, text)
+                card = getattr(adapter, '_foundry_clarify_prompt', None)
+                if callable(card):
+                    turn_ctx.foundry_clarify = lambda *args: card(call_event, *args)
+            return
         if not getattr(self, "_voice_realtime_controllers", None):
             return
         if str(getattr(message_type, "value", message_type) or "").lower() not in ("voice", "text"):

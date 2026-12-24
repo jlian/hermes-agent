@@ -1535,6 +1535,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "approval_mentions": False,
         # Voice-channel inactivity timeout (seconds); 0 = stay until `/voice leave`.
         "voice_channel_inactivity_timeout_seconds": 300,
+        "azure_gpt_live": {"enabled": False, "endpoint": "", "deployment": ""},
         # Minimum seconds before force-stopping a VC playback; the adapter probes clip duration and
         # extends this floor so long TTS isn't cut off.
         "voice_playback_timeout_seconds": 120,
@@ -2770,6 +2771,8 @@ OPTIONAL_ENV_VARS = OptionalEnvVars({
         "AWS Profile", None, password=False),
     "AZURE_FOUNDRY_API_KEY": _prov("Azure Foundry API key for custom Azure endpoints",
         "Azure Foundry API Key", "https://ai.azure.com/", advanced=False),
+    "AZURE_GPT_LIVE_API_KEY": _prov("Azure OpenAI resource key for Discord Azure GPT-Live calls",
+        "Discord Azure GPT-Live API Key", "https://ai.azure.com/"),
     "AZURE_FOUNDRY_BASE_URL": _prov(
         "Azure Foundry base URL (set via 'hermes model' for endpoint-specific config)",
         "Azure Foundry base URL", None, password=False),

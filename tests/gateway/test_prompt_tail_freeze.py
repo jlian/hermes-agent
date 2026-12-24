@@ -199,6 +199,8 @@ def _source():
 class _VcAdapter:
     def __init__(self, value):
         self.value = value
+        # The note is about the call bound to this chat (``_source()``), not any call in the guild.
+        self._voice_text_channels = {777: "c1"} if value else {}
 
     def get_voice_channel_context(self, guild_id):
         return self.value
@@ -235,9 +237,9 @@ class TestVoiceChannelSidecarNote:
     def test_leaving_channel_injects_disconnect_note(self):
         runner, adapter = _vc_runner("**Voice:** dev-vc (2 members)")
         runner._voice_channel_sidecar_note(_vc_event(), _source(), "sk")
-        adapter.value = ""
+        adapter.value, adapter._voice_text_channels = "", {}  # leaving unbinds the call
         note = runner._voice_channel_sidecar_note(_vc_event(), _source(), "sk")
-        assert note
+        assert note and "not connected" in note
 
     def test_never_in_channel_injects_nothing(self):
         runner, _ = _vc_runner("")

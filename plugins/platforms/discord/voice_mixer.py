@@ -7,14 +7,18 @@ discord.py's sender thread while children change on the asyncio loop, hence the 
 
 import logging
 import threading
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, Callable, List, Optional
 
 import discord
 
 try:
     from .ffmpeg_utils import resolve_ffmpeg_executable
+    from .voice import fenced_playout
+    from .voice.fenced_playout import PlayoutFence
 except ImportError:
     from ffmpeg_utils import resolve_ffmpeg_executable
+    from voice import fenced_playout
+    from voice.fenced_playout import PlayoutFence
 
 if TYPE_CHECKING:  # numpy is an optional ("voice" extra) dep — never import at runtime top-level
     import numpy as np
@@ -103,6 +107,8 @@ class StreamSpeechChild:
         self.fade_frames = max(0, fade_in_ms // FRAME_LENGTH_MS)
         self._fade_done = 0
         self._buf = bytearray()
+        self._position = 0
+        self.frame_span = (0, 0)
         self._ended = False
         self._lock = threading.Lock()
 
@@ -119,6 +125,7 @@ class StreamSpeechChild:
     def clear(self) -> None:
         """Drop buffered audio immediately (barge-in)."""
         with self._lock:
+            self._position += len(self._buf)
             self._buf.clear()
 
     @property
@@ -133,8 +140,10 @@ class StreamSpeechChild:
 
     def read_frame(self) -> Optional[np.ndarray]:
         with self._lock:
+            start = self._position
             if len(self._buf) < FRAME_SIZE:
                 if self._ended and self._buf:
+                    self._position += len(self._buf)
                     chunk = bytes(self._buf) + b"\x00" * (FRAME_SIZE - len(self._buf))
                     self._buf.clear()
                 else:
@@ -145,6 +154,8 @@ class StreamSpeechChild:
             else:
                 chunk = bytes(self._buf[:FRAME_SIZE])
                 del self._buf[:FRAME_SIZE]
+                self._position += FRAME_SIZE
+            self.frame_span = (start, self._position)
 
         np = _require_numpy()
         samples = np.frombuffer(chunk, dtype=np.int16).astype(np.float32)
@@ -155,6 +166,21 @@ class StreamSpeechChild:
         if gain != 1.0:
             samples = samples * gain
         return samples
+
+
+class CommittedSpeechChild(StreamSpeechChild):
+    """A call-owned stream: :meth:`VoiceMixer.read` checks it against its call every frame and
+    reports each handed-off frame's byte span to ``on_packet``."""
+
+    def __init__(self, *, gain: float, on_packet: Callable[[int, int], None] | None = None):
+        super().__init__("committed-reply", gain=gain)
+        self.on_packet = on_packet
+
+    def abort(self) -> None:
+        # Revoke before discarding so a producer racing this detach cannot refill it.
+        with self._lock:
+            self._ended = True
+            self._buf.clear()
 
 
 class VoiceMixer(discord.AudioSource):
@@ -169,7 +195,9 @@ class VoiceMixer(discord.AudioSource):
                  duck_release_ms: int = 400):
         self._lock = threading.Lock()
         self._ambient: Optional[MixerChild] = None
-        self._speech: list[MixerChild] = []
+        self._speech: list[MixerChild | StreamSpeechChild] = []
+        self._exclusive_speech: CommittedSpeechChild | None = None
+        self._exclusive_fence: PlayoutFence | None = None
         self._ambient_gain, self._duck_gain, self._speech_gain = float(ambient_gain), float(duck_gain), float(speech_gain)
         # When speech ends, ramp the ambient back up over this many frames instead of jumping.
         self._duck_release_frames = max(1, duck_release_ms // FRAME_LENGTH_MS)
@@ -187,18 +215,23 @@ class VoiceMixer(discord.AudioSource):
             gain_now = self._duck_gain if self._speech_active else self._ambient_gain
             self._ambient = MixerChild(pcm, loop=True, gain=gain_now, fade_in_ms=200)
 
-    def play_speech(self, pcm: bytes, *, gain: Optional[float] = None, fade_in_ms: int = 40) -> None:
-        """Layer a one-shot speech clip over the ambient bed (ducks ambient)."""
+    def play_speech(self, pcm: bytes, *, gain: Optional[float] = None, fade_in_ms: int = 40) -> Optional[MixerChild]:
+        """Layer a speech clip over the ambient bed and return its cancellation handle; None while
+        a reserved stream owns speech."""
         if not pcm:
-            return
+            return None
         with self._lock:
-            self._speech.append(MixerChild(
+            if self._exclusive_speech is not None:
+                return None
+            child = MixerChild(
                 pcm, gain=self._speech_gain if gain is None else float(gain), fade_in_ms=fade_in_ms,
-            ))
+            )
+            self._speech.append(child)
             self._speech_active = True
             self._duck_release_left = 0
             if self._ambient is not None:
                 self._ambient.gain = self._duck_gain
+        return child
 
     def attach_speech_stream(self, child: StreamSpeechChild) -> None:
         """Attach (idempotent) a :class:`StreamSpeechChild`.
@@ -208,19 +241,62 @@ class VoiceMixer(discord.AudioSource):
         Ducking engages per-frame while the stream is audible.
         """
         with self._lock:
-            if self._closed or child in self._speech:
+            if self._closed or self._exclusive_speech is not None or child in self._speech:
                 return
             self._speech.append(child)
+
+    def create_committed_speech(self, *, gain: float,
+                                on_packet: Callable[[int, int], None] | None = None) -> CommittedSpeechChild:
+        # The gateway plugin and bundled bridge can load under separate module names.
+        # Use the same class that this mixer's revocation recognizes.
+        return CommittedSpeechChild(gain=gain, on_packet=on_packet)
+
+    def reserve_speech_stream(self, child: CommittedSpeechChild, call_is_current: Callable[[], bool]) -> bool:
+        """A starving reply still owns the only speech slot until its turn releases it."""
+        with self._lock:
+            if self._closed or self._exclusive_speech is not None or self._speech:
+                return False
+            self._speech.append(child)
+            self._exclusive_speech = child
+            self._exclusive_fence = PlayoutFence(call_is_current)
+            return True
 
     @property
     def speech_active(self) -> bool:
         with self._lock:
             return self._speech_active
 
-    def stop_speech(self) -> None:
-        """Drop any in-flight speech immediately and release the duck."""
+    def stop_speech(self, child: MixerChild | StreamSpeechChild | None = None) -> None:
+        """Drop one clip, or all in-flight speech when revoking the entire call."""
         with self._lock:
-            self._speech.clear()
+            if self._exclusive_speech is not None and (child is None or child is self._exclusive_speech):
+                self._revoke_reserved_speech_locked()
+                if child is not None:
+                    return
+            if child is None:
+                self._speech.clear()
+            elif child not in self._speech:
+                return
+            else:
+                self._speech.remove(child)
+                if self._speech:
+                    return
+            self._begin_duck_release_locked()
+
+    def revoke_reserved_speech(self) -> None:
+        """Synchronously drop only the reserved owner's audio, not the mixer or ambience."""
+        with self._lock:
+            self._revoke_reserved_speech_locked()
+
+    def _revoke_reserved_speech_locked(self) -> None:
+        child = self._exclusive_speech
+        if self._exclusive_fence is not None:
+            self._exclusive_fence.revoked = True
+        self._exclusive_speech = self._exclusive_fence = None
+        if isinstance(child, CommittedSpeechChild):
+            child.abort()
+        if child in self._speech:
+            self._speech.remove(child)
             self._begin_duck_release_locked()
 
     def _begin_duck_release_locked(self) -> None:
@@ -233,6 +309,9 @@ class VoiceMixer(discord.AudioSource):
         with self._lock:
             if self._closed:
                 return SILENCE_FRAME
+            if self._exclusive_fence is not None and not self._exclusive_fence.current():
+                self._revoke_reserved_speech_locked()
+            fence, owner = self._exclusive_fence, self._exclusive_speech
             np = _require_numpy()
             acc: Optional[np.ndarray] = None
 
@@ -243,7 +322,7 @@ class VoiceMixer(discord.AudioSource):
             # lets the ambient bed swell back between sentences.
             audible = False
             if self._speech:
-                still_live: list[MixerChild] = []
+                still_live: list[MixerChild | StreamSpeechChild] = []
                 for child in self._speech:
                     frame = child.read_frame()
                     if frame is None:
@@ -277,12 +356,24 @@ class VoiceMixer(discord.AudioSource):
             if acc is None:
                 return SILENCE_FRAME
             np.clip(acc, -32768, 32767, out=acc)
-            return acc.astype(np.int16).tobytes()
+            pcm = acc.astype(np.int16).tobytes()
+            if audible and fence is not None:
+                # Reserved speech is checked against its call here and sent straight from
+                # discord.py's player thread, like Grok's stream, instead of hopping through
+                # the gateway loop. A busy loop then can't drop it; at most one frame may
+                # follow a revocation.
+                if not fence.current():
+                    self._revoke_reserved_speech_locked()
+                    return SILENCE_FRAME
+                if isinstance(owner, CommittedSpeechChild) and owner.on_packet is not None:
+                    owner.on_packet(*owner.frame_span)
+            return pcm
 
     def cleanup(self) -> None:  # called by discord.py when playback stops
         with self._lock:
             self._closed = True
             self._ambient = None
+            self._revoke_reserved_speech_locked()
             self._speech.clear()
 
 

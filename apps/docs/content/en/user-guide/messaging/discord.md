@@ -846,6 +846,65 @@ For the full setup and operational guide, see:
 - [Voice Mode](../features/voice-mode.md)
 - [Use Voice Mode with Hermes](../../guides/use-voice-mode-with-hermes.md)
 
+### Azure GPT-Live for Discord calls
+
+Opt in to the Azure Foundry WebSocket for `/voice join` from a Discord text channel or thread:
+
+```yaml
+discord:
+  azure_gpt_live:
+    enabled: true
+    endpoint: https://YOUR-RESOURCE.openai.azure.com
+    deployment: gpt-live-1.2
+```
+
+Set `AZURE_GPT_LIVE_API_KEY` in the gateway profile's `.env`, not in YAML. `deployment`
+is the Azure deployment name, which may differ from the model name. The speaking voice uses
+`voice.gpt_live.voice` (defaults to `marin`). This opt-in is Discord-only: it does not change
+`voice.voice_chat_mode`, standalone STT/TTS, or Desktop. When enabled it takes precedence over
+Grok and classic Discord voice and does not fall back if Azure cannot start. Leave it disabled
+to keep the normal Grok/classic selection. Restart the gateway after changing these settings.
+
+The caller must be the only human in the room. Azure receives mic audio and a bounded slice
+of recent visible text from the initiating chat. Hermes runs real work in that chat, and casual
+exchanges produce quiet, italicized captions there during the call. Each speaker's caption is
+edited independently, even when they overlap. A gap of at least 1.8 seconds in a speaker's
+transcript starts a new message. The first message from a speaker, a change of speaker, or a pause
+of at least seven seconds shows their icon. The default icons are a microphone and display name
+for the caller and a robot for the bot. To use custom avatars, map each Discord user or bot ID to a
+custom emoji in `discord.azure_gpt_live.caption_emojis`. For a round avatar, upload an emoji with a
+circular crop and transparent corners; Discord doesn't round inline emoji.
+A private diagnostic text trace is
+saved on the gateway host. The bridge warns and hangs up after two minutes without caller
+activity, with no fixed client-side call duration or automatic rejoin. GPT-Live greets the
+caller when a call starts.
+
+If the Azure socket drops, Hermes can reconnect within the same Discord call without
+greeting again or restarting delegated work. It also retries any part of a completed
+reply it had not yet sent to Azure. Audio already sent to Azure may not have played
+before the connection dropped; the text thread still has the full result.
+
+Set `standby: true` under `discord.azure_gpt_live` to park an idle call instead of hanging up:
+
+```yaml
+discord:
+  azure_gpt_live:
+    standby: true
+```
+
+After two minutes without caller activity, Hermes closes the Azure session but stays in the
+Discord voice channel and listens locally. Speaking or unmuting starts a new Azure session
+seeded with the latest chat text, and the speech that woke it (up to 10 seconds) is sent along,
+so GPT-Live answers it without a greeting. Azure has no billed idle time while parked.
+
+GPT-Live handles conversational interruptions, speaking style, and ordinary clarifications.
+The Discord bridge plays the provider's audio in order; microphone activity alone doesn't
+pause the mixer or cancel backend work. If GPT-Live hands off
+an ordinary follow-up during a running voice task, the follow-up steers that task rather
+than queuing a new one. Start a side question with “by the way” to keep it separate:
+if GPT-Live hands it off, Hermes uses the same tool-free context snapshot as `/btw`
+without changing the original task. This is not a way to run a second tool-backed task.
+
 ### Voice Channel Audio Effects (ambient + verbal acks)
 
 When the bot is in a voice channel, you can give it a more conversational feel: a short verbal acknowledgement ("let me look into that") before it starts working, and a subtle ambient "thinking" bed that plays underneath while tools run — the speech ducks the ambient down and swells it back when finished, similar to Grok voice mode.

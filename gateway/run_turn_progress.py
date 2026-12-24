@@ -154,10 +154,14 @@ def publish_worker_tool_event(authority, session_id, generation, frame) -> bool:
     return True
 
 
+def _lower_first(text: str) -> str:
+    return text[:1].lower() + text[1:]
+
+
 class GatewayTurnProgressMixin:
 
     def _skip_discord_voice_consult_text_progress(self) -> bool:
-        """True when this turn is a Grok Voice hand-off whose text stays out of the bound channel
+        """True when this turn is a voice hand-off whose text stays out of the bound channel
         (no "running terminal" bubbles in #general for a spoken task; decided at turn start)."""
         return getattr(self._ctx, "voice_consult_silent", False)  # ty: ignore[missing-attribute]
 
@@ -219,6 +223,7 @@ class GatewayTurnProgressMixin:
             self._progress_subagent_notice(preview, kwargs)
             return
         self._progress_live_status(event_type, tool_name, args)
+        self._progress_foundry_tool(event_type, tool_name, args)
         # "log" mode: append tool.started lines to the log queue, silent in chat. Handled before
         # the progress_queue guard because log mode runs without a chat progress queue.
         if ctx.log_queue is not None and event_type == "tool.started" and tool_name and tool_name != "_thinking":
@@ -303,6 +308,25 @@ class GatewayTurnProgressMixin:
                 adapter.set_status_text(ctx.source.chat_id, None)
         except Exception as err:
             logger.debug("live status update failed: %s", err)
+
+    def _progress_foundry_tool(self, event_type: str, tool_name, args) -> None:
+        """A GPT-Live call hears each tool start as quiet context, so long tasks are not silent."""
+        ctx = self._ctx
+        relay = getattr(ctx, "foundry_update", None)
+        if relay is None or event_type != "tool.started" or not tool_name or tool_name in {"_thinking", "clarify"}:
+            return
+        loop = ctx._loop_for_step
+        if loop is None or loop.is_closed() or not ctx._run_still_current() or self._agent_interrupted():
+            return
+        from agent.display import build_tool_label
+        note = f"Hermes is now {_lower_first(build_tool_label(tool_name, args or {}, max_len=120) or f'using {tool_name}')}."
+
+        def enqueue():
+            if ctx._run_still_current() and not self._agent_interrupted():
+                relay("thinking", note)
+
+        with suppress(RuntimeError):
+            loop.call_soon_threadsafe(enqueue)
 
     def _progress_onboarding_hint(self, kwargs: dict) -> None:
         """First-touch onboarding: the first time a tool exceeds _LONG_TOOL_THRESHOLD_S while
@@ -1223,6 +1247,10 @@ class GatewayTurnProgressMixin:
         ctx = self._ctx
         if ctx.mute_notification_reply or not self._status_live():
             return
+        diagnostic = is_warning_status(event_type, message)
+        if (getattr(ctx, 'foundry_call_event', None) is not None
+                and ctx.voice_consult_silent and not diagnostic):
+            return  # Keep actionable failures on their native path, but no routine status posts.
         # Lifecycle diagnostics (including provider fallback notices) are UI affordances for a
         # human caller. Sending them to a known bot peer can create a new inbound turn and a loop.
         from gateway.bot_peer_notices import automatic_notices_allowed
@@ -1255,7 +1283,7 @@ class GatewayTurnProgressMixin:
             if fut is not None and ctx._cleanup_progress:
                 fut.add_done_callback(self._track_future_cleanup_id)
         render_notification(present, platform=ctx.source.platform, user_config=ctx.user_config,
-                            diagnostic=is_warning_status(event_type, message))
+                            diagnostic=diagnostic)
 
 
 def local_viewer_turn(runner) -> bool:

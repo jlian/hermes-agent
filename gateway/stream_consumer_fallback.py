@@ -571,6 +571,14 @@ class StreamFallbackMixin:
                 # actually carried the final response, vs. unrelated commentary delivered during a session
                 # split (#14238).
                 self._delivered_commentary_texts.append(text)
+                if self._on_commentary_delivered:
+                    try:
+                        current = self._run_still_current()
+                        logger.info("Discord voice commentary delivered: chars=%d current=%s", len(text), current)
+                        if current:
+                            self._on_commentary_delivered(text)
+                    except Exception:
+                        logger.debug("Commentary delivery hook failed", exc_info=True)
             return result.success
         except Exception as e:
             logger.error("Commentary send error: %s", e)

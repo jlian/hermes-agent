@@ -129,7 +129,7 @@ async def test_a_billing_or_auth_failure_holds_bot_turns_until_a_human_writes(mo
     runner._bot_loop_guard = _guard(clock, bot_replies_expect_reply=True)
     runner._adapter_profile_for_source = lambda source: ""
 
-    async def _delivered(*args):
+    async def _delivered(*args, **kwargs):
         return True
     runner._hmwa_deliver_turn_response = _delivered
 

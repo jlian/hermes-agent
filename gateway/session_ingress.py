@@ -56,8 +56,8 @@ async def admit_message(authority, event):
         if committed is not None and not committed.done():
             committed.set_result(None)  # the row is durable (any status): a barrier may go on
     except AuthorityRefusal as exc:
-        if exc.reason == 'stale_generation' and exc.field == 'route':
-            return None  # a later /stop or /new of the chat fenced it, as main cancels a queued row
+        if exc.reason == 'stale_generation' and exc.field in ('route', 'voice_call'):
+            return None  # the route was fenced or the call that captured this utterance ended
         if exc.reason == 'invalid_params' and exc.field:
             # Refused before commit (_validate_native): a refusal notice instead of a generic turn error.
             # The reply reaches the whole chat, so only content clauses are named; trust and provenance
@@ -164,6 +164,8 @@ def _hand_back_delivery_choice(event, adopter):
     if event.voice_reply_consumed:
         adopter.voice_reply_consumed = True
         adopter.voice_text_mirror = event.voice_text_mirror
+    if isinstance(voice_event := getattr(event, '_queued_voice_reply_event', None), MessageEvent):
+        adopter._queued_voice_reply_event = voice_event
 
 
 def _move_marker(source, target):

@@ -10,6 +10,7 @@ class DiscordVoiceInfoMixin:
     _voice_receivers: dict[int, Any]
     _voice_text_channels: dict[int, Any]
     _voice_sources: dict[int, dict[str, Any]]
+    _revoke_voice_call: Any
     _client: Any
     discard_pending_voice_input: Any
 
@@ -21,7 +22,8 @@ class DiscordVoiceInfoMixin:
         bound source, whose chat would otherwise keep routing turns into the old conversation."""
         if text_channel_id is not None:
             previous = self._voice_text_channels.get(guild_id)
-            if previous is not None and previous != text_channel_id:
+            if previous != text_channel_id:
+                self._revoke_voice_call(guild_id)
                 self.discard_pending_voice_input(guild_id)
                 if source is None:
                     self._voice_sources.pop(guild_id, None)

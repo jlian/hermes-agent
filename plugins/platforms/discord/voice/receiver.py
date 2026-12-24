@@ -12,11 +12,26 @@ import subprocess
 import threading
 import time
 from collections import defaultdict
+from dataclasses import dataclass
+from typing import Protocol
 
 from plugins.platforms.discord.ffmpeg_utils import resolve_ffmpeg_executable
 from plugins.platforms.discord.voice.speaker import note_packet_speaker, packet_speaker
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class ChainedPCM:
+    ssrc: int
+    user_id: int
+    offset: int
+    pcm: bytes | None
+    clip: bytes | None
+
+
+class _OpusDecoder(Protocol):
+    def decode(self, data: bytes | None, /) -> bytes: ...
 
 
 class VoiceReceiver:
@@ -27,7 +42,10 @@ class VoiceReceiver:
     MIN_SPEECH_DURATION = 0.5  # minimum seconds to process (skip noise)
     SAMPLE_RATE = 48000        # Discord native rate
     CHANNELS = 2               # Discord sends stereo
+    MAX_UTTERANCE_BYTES = 30 * SAMPLE_RATE * CHANNELS * 2
     REKEY_FAILURE_STREAK = 25  # consecutive NaCl failures → re-resolve creds
+    # Lost packets (seq gaps) Opus conceals per stream; a longer gap is not padded.
+    MAX_CONCEALED_PACKETS = 5
     DAVE_MAGIC_MARKER = b"\xfa\xfa"  # last 2 bytes of every DAVE protocol frame
     # davey decrypt-failure reasons that mean the frame is plain Opus, not ciphertext.
     DAVE_PLAIN_OPUS_REASONS = ("NoDecryptorForUser", "UnencryptedWhenPassthroughDisabled")
@@ -52,13 +70,26 @@ class VoiceReceiver:
 
         # SSRC -> user_id mapping (populated from SPEAKING events)
         self._ssrc_to_user: dict[int, int] = {}
+        self._speaking_hook_installed = False
         # SSRC -> the speaker every packet in its buffer named on arrival (0 = none or they differ)
         self._capture_speaker: dict[int, int] = {}
         self._lock = threading.Lock()
         self._buffers: dict[int, bytearray] = defaultdict(bytearray)
         self._last_packet_time: dict[int, float] = {}
+        self._capture_epoch = 0
+        self._pause_epoch = 0
+        self.chained_input = False
+        self._azure_gpt_live = False
+        self._foundry_input = None
+        self._capture_grants: frozenset[int] = frozenset()
+        self._stream_offsets: dict[int, int] = {}
+        self._stream_sequences: dict[int, int] = {}
+        self._stream_paused: set[int] = set()
+        self._capture_socket = getattr(getattr(voice_client, "_connection", None), "ws", None)
+        self._capture_udp = getattr(getattr(voice_client, "_connection", None), "socket", None)
+        self._capture_channel = getattr(getattr(voice_client, "channel", None), "id", None)
         # Opus decoder per SSRC (each user needs own decoder state)
-        self._decoders: dict[int, object] = {}
+        self._decoders: dict[int, _OpusDecoder] = {}
         # Don't capture while the bot speaks. A depth, not a flag: an ack and a reply can overlap,
         # and the first to finish must not re-open capture under the other.
         self._pause_depth = 0
@@ -83,7 +114,10 @@ class VoiceReceiver:
         conn = self._vc._connection
         self._resolve_credentials(conn)
 
-        self._install_speaking_hook(conn)
+        self.install_speaking_hook()
+        if self.chained_input:
+            with self._lock:
+                self._sync_capture_epoch()
         conn.add_socket_listener(self._on_packet)
         self._running = True
         logger.info("VoiceReceiver started (bot_ssrc=%d)", self._bot_ssrc)
@@ -151,15 +185,16 @@ class VoiceReceiver:
         """Re-resolve decryption state from the live connection.
 
         Cheap and idempotent (attribute reads plus one small copy), so
-        callers invoke it on every trigger — session description, DAVE
-        epoch prepare, a membership change in the channel, or a decrypt
-        failure streak — without needing to coalesce.
+        callers invoke it after session descriptions, DAVE transitions,
+        membership changes, or a decrypt failure streak. Credential changes
+        do not change Discord's SSRC-to-user mapping or invalidate decoded PCM.
         """
         if not self._running:
             return
         try:
             conn = self._vc._connection
-            self._resolve_credentials(conn)
+            with self._lock:
+                self._resolve_credentials(conn)
             self._nacl_fail_streak = 0
             logger.info(
                 "VoiceReceiver credentials refreshed (%s; bot_ssrc=%d, dave=%s)",
@@ -180,11 +215,9 @@ class VoiceReceiver:
         except Exception:
             pass
         with self._lock:
-            self._buffers.clear()
-            self._last_packet_time.clear()
+            self._discard_pending_locked()
             self._decoders.clear()
             self._ssrc_to_user.clear()
-            self._capture_speaker.clear()
         logger.info(
             "VoiceReceiver stopped (frames ok=%d, decrypt_failed=%d, "
             "dave_unmapped_dropped=%d)",
@@ -194,26 +227,43 @@ class VoiceReceiver:
         )
 
     def pause(self):
-        self._pause_depth += 1
-        self._paused = True
+        with self._lock:
+            self._pause_depth += 1
+            self._paused = True
+            if self.chained_input:
+                self._pause_epoch += 1
+                self._stream_paused.update(self._buffers)
 
     def resume(self):
-        self._pause_depth = max(0, self._pause_depth - 1)
-        self._paused = self._pause_depth > 0
+        with self._lock:
+            self._pause_depth = max(0, self._pause_depth - 1)
+            self._paused = self._pause_depth > 0
 
     # --- SSRC -> user_id mapping via SPEAKING opcode hook ---
 
     def map_ssrc(self, ssrc: int, user_id: int):
         with self._lock:
+            self._sync_capture_epoch()
+            if ((mapped := self._ssrc_to_user.get(ssrc)) and mapped != user_id
+                    or (captured := self._capture_speaker.get(ssrc)) and captured != user_id):
+                self._discard_ssrc_locked(ssrc)
             self._ssrc_to_user[ssrc] = user_id
 
-    def _install_speaking_hook(self, conn):
+    def install_speaking_hook(self) -> None:
         """Wrap the voice websocket hook to capture SPEAKING events (op 5); ``conn.hook`` is
         re-passed on each (re)connect, so wrap it on the state AND the live websocket."""
+        if self._speaking_hook_installed:
+            return
+        conn = self._vc._connection
         original_hook = conn.hook
         receiver_self = self
 
         async def wrapped_hook(ws, msg):
+            chained = receiver_self.chained_input
+            if chained and ws is not conn.ws:
+                if original_hook:
+                    await original_hook(ws, msg)
+                return
             if isinstance(msg, dict) and msg.get("op") == 5:
                 data = msg.get("d", {})
                 ssrc = data.get("ssrc")
@@ -221,7 +271,7 @@ class VoiceReceiver:
                 if ssrc and user_id:
                     logger.info("SPEAKING event: ssrc=%d -> user=%s", ssrc, user_id)
                     receiver_self.map_ssrc(int(ssrc), int(user_id))
-            if original_hook:
+            if original_hook and not chained:
                 await original_hook(ws, msg)
             # Re-resolve decryption state after the events that change it.
             # DiscordVoiceWebSocket.received_message dispatches the op (which
@@ -240,10 +290,29 @@ class VoiceReceiver:
             #         upgrade path's set_passthrough_mode(True, 10)
             if isinstance(msg, dict):
                 op = msg.get("op")
-                if op in (4, 24):
+                immediate_transition = chained and op == 21 and (msg.get("d") or {}).get("transition_id") == 0
+                if op == 2:  # READY means a new voice session, not a resumable websocket.
+                    with receiver_self._lock:
+                        receiver_self._sync_capture_epoch()
+                        receiver_self._discard_pending_locked()
+                        receiver_self._ssrc_to_user.clear()
+                elif op == 13:  # CLIENT_DISCONNECT can arrive before guild membership hooks.
+                    departed = str((msg.get("d") or {}).get("user_id"))
+                    with receiver_self._lock:
+                        stale = [ssrc for ssrc, user in receiver_self._ssrc_to_user.items() if str(user) == departed]
+                        if stale:
+                            for ssrc in stale:
+                                receiver_self._discard_ssrc_locked(ssrc)
+                                del receiver_self._ssrc_to_user[ssrc]
+                elif chained and not receiver_self._running and (op in (4, 22, 24) or immediate_transition):
+                    with receiver_self._lock:
+                        receiver_self._sync_capture_epoch()
+                elif op in (4, 24):
                     receiver_self.refresh_credentials(f"voice ws op {op}")
                 elif op == 21:
-                    if (msg.get("d") or {}).get("protocol_version") == 0:
+                    if immediate_transition:
+                        receiver_self.refresh_credentials("voice ws op 21 immediate transition")
+                    if not immediate_transition and (msg.get("d") or {}).get("protocol_version") == 0:
                         # Pending downgrade: upstream enables plaintext
                         # passthrough for up to 120s (set_passthrough_mode).
                         receiver_self.note_dave_passthrough_window(120.0)
@@ -263,8 +332,13 @@ class VoiceReceiver:
                     ):
                         receiver_self.note_dave_passthrough_window(10.0)
 
+            # For the incremental path revoke the capture before another hook can yield.
+            if original_hook and chained:
+                await original_hook(ws, msg)
+
         # Set on connection state (for future reconnects)
         conn.hook = wrapped_hook
+        self._speaking_hook_installed = True
         try:
             from discord.utils import MISSING
             if hasattr(conn, 'ws') and conn.ws is not MISSING:
@@ -273,15 +347,50 @@ class VoiceReceiver:
         except Exception as e:
             logger.warning("Could not install hook on live ws: %s", e)
 
+    def set_chained_capture(self, enabled: bool = False) -> None:
+        """Switch grant-gated streaming capture on/off; never inherit legacy PCM or a decoder."""
+        with self._lock:
+            if self.chained_input == enabled:
+                return
+            self._discard_pending_locked()
+            self._decoders.clear()
+            self._capture_grants = frozenset()
+            self.chained_input = enabled
+
+    def update_capture_grants(self, grants: frozenset[int]) -> None:
+        """Publish loop-observed authorization, invalidating old capture on any revocation."""
+        with self._lock:
+            if not self._capture_grants <= grants:
+                self._discard_pending_locked()
+            self._capture_grants = grants
+
+    def revoke_capture_grant(self, user_id: int) -> None:
+        """Fence a Discord authorization event even if the cache already reflects a later grant."""
+        self.update_capture_grants(self._capture_grants - {user_id})
+
     # --- Packet handler (called from SocketReader thread) ---
 
     def _on_packet(self, data: bytes):
+        with self._lock:
+            epoch, pause = self._capture_epoch, self._pause_epoch
+            if not self._running or self._paused:
+                return
+            user_id = 0
+            if self.chained_input:
+                # Decode here on Discord's socket thread, only for a speaker the event loop granted
+                # (update_capture_grants). The loop re-checks live policy before any PCM leaves, and
+                # a revocation discards everything buffered, so no per-packet hop to the loop.
+                if len(data) < 16:
+                    return
+                ssrc = struct.unpack_from('>I', data, 8)[0]
+                user_id = self._ssrc_to_user.get(ssrc, 0)
+                if not user_id or ssrc == self._bot_ssrc or user_id not in self._capture_grants:
+                    return
+        self._receive_packet(data, epoch, pause, user_id)
+
+    def _receive_packet(self, data: bytes, ingress_epoch: int, ingress_pause: int, witnessed=0):
         if not self._running or self._paused:
             return
-
-        # One consistent credential generation for this packet — a refresh
-        # on another thread swaps the whole tuple, never half of it.
-        secret_key, dave_session, dave_pver, _dave_downgraded = self._creds
 
         # Log first few raw packets for debugging
         self._packet_debug_count += 1
@@ -324,7 +433,15 @@ class VoiceReceiver:
         # Speaker decided once on arrival, before any decrypt/decode (the roster may change
         # meanwhile). SPEAKING may never be resent after a rejoin, hence the sole-speaker fallback.
         with self._lock:
-            user_id = packet_speaker(self, ssrc)
+            epoch = self._sync_capture_epoch()
+            pause_epoch = self._pause_epoch
+            if self.chained_input and (not witnessed or ingress_epoch != epoch
+                                       or ingress_pause != pause_epoch):
+                return
+            if witnessed and not self.chained_input:
+                return
+            secret_key, dave_session, dave_pver, _dave_downgraded = self._creds
+            user_id = witnessed or packet_speaker(self, ssrc)
         header = bytes(data[:header_size])
         payload_with_nonce = data[header_size:]
         # --- NaCl transport decrypt (aead_xchacha20_poly1305_rtpsize) ---
@@ -414,21 +531,50 @@ class VoiceReceiver:
 
         # --- Opus decode -> PCM ---
         try:
-            if ssrc not in self._decoders:
-                import discord
-                # ty's isolated env lacks the SDK; discord/__init__ imports .opus.
-                self._decoders[ssrc] = discord.opus.Decoder()  # ty: ignore[missing-attribute]
-            pcm = self._decoders[ssrc].decode(decrypted)
-            self._decode_ok += 1
             with self._lock:
-                note_packet_speaker(self, ssrc, user_id)
-                self._buffers[ssrc].extend(pcm)
-                self._last_packet_time[ssrc] = time.monotonic()
+                if epoch != self._capture_epoch or pause_epoch != self._pause_epoch:
+                    return
+                concealed = 0
+                if self.chained_input:
+                    previous = self._stream_sequences.get(ssrc)
+                    step = 1 if previous is None else (seq - previous) % 65536
+                    if step == 0 or step > 32768:
+                        return  # duplicate or late: Opus decoder state only moves forward
+                    if step > 1:
+                        concealed = min(step - 1, self.MAX_CONCEALED_PACKETS)
+                    self._stream_sequences[ssrc] = seq
+                if ssrc not in self._decoders:
+                    import discord
+                    # ty's isolated env lacks the SDK; discord/__init__ imports .opus.
+                    self._decoders[ssrc] = discord.opus.Decoder()  # ty: ignore[missing-attribute]
+                decoder = self._decoders[ssrc]
+            # Opus packet-loss concealment keeps the phrase's timing across a lost packet.
+            pcm = b''.join(decoder.decode(None) for _ in range(concealed)) + decoder.decode(decrypted)
+            self._decode_ok += 1
+            self._buffer_decoded(ssrc, user_id, pcm, epoch, pause_epoch)
         except Exception as e:
             with self._lock:
-                self._decoders.pop(ssrc, None)
+                if epoch == self._capture_epoch:
+                    self._decoders.pop(ssrc, None)
             logger.debug("Opus decode error for SSRC %s; reset decoder: %s", ssrc, e)
             return
+
+    def _buffer_decoded(self, ssrc, user_id, pcm, epoch, pause_epoch):
+        with self._lock:
+            if (not self._running or self._paused or epoch != self._sync_capture_epoch()
+                    or pause_epoch != self._pause_epoch
+                    or (self.chained_input and user_id not in self._capture_grants)):
+                return
+            note_packet_speaker(self, ssrc, user_id)
+            buf = self._buffers[ssrc]
+            if self.chained_input:
+                buf.extend(pcm)
+                if excess := max(0, len(buf) - self.MAX_UTTERANCE_BYTES):
+                    del buf[:excess]
+                    self._stream_offsets[ssrc] = self._stream_offsets.get(ssrc, 0) + excess
+            else:
+                buf.extend(pcm[:self.MAX_UTTERANCE_BYTES - len(buf)])
+            self._last_packet_time[ssrc] = time.monotonic()
 
     def _dave_fallback_payload(self, ssrc: int, payload: bytes, error: Exception) -> bytes | None:
         """The transport (NaCl-decrypted) payload to decode after a failed DAVE decrypt, or None to
@@ -460,31 +606,58 @@ class VoiceReceiver:
 
     def check_silence(self) -> list:
         """Return list of (user_id, pcm_bytes) for completed utterances."""
-        now = time.monotonic()
-        completed = []
         with self._lock:
-            ssrc_user_map = dict(self._ssrc_to_user)
-            ssrc_list = list(self._buffers.keys())
-            for ssrc in ssrc_list:
-                last_time = self._last_packet_time.get(ssrc, now)
-                silence_duration = now - last_time
-                buf = self._buffers[ssrc]
-                # 48kHz, 16-bit, stereo = 192000 bytes/sec
-                buf_duration = len(buf) / (self.SAMPLE_RATE * self.CHANNELS * 2)
-                if silence_duration >= self.SILENCE_THRESHOLD and buf_duration >= self.MIN_SPEECH_DURATION:
-                    captured = self._capture_speaker.pop(ssrc, 0)
-                    # SPEAKING mapping, else the speaker every packet in the buffer named.
-                    user_id = ssrc_user_map.get(ssrc) or captured
-                    if user_id:
-                        completed.append((user_id, bytes(buf)))
-                    self._buffers[ssrc] = bytearray()
-                    self._last_packet_time.pop(ssrc, None)
-                elif silence_duration >= self.SILENCE_THRESHOLD * 2:
-                    # Stale buffer with no valid user — discard
-                    self._buffers.pop(ssrc, None)
-                    self._last_packet_time.pop(ssrc, None)
-                    self._capture_speaker.pop(ssrc, None)
-        return completed
+            self._sync_capture_epoch()
+            return [(frame.user_id, frame.clip) for frame in self._poll_pcm_locked(False)]
+
+    def poll_chained_pcm(self) -> tuple[int, int, list[ChainedPCM]]:
+        """Use the ordinary endpoint while exposing bounded, non-destructive PCM deltas."""
+        with self._lock:
+            epoch = self._sync_capture_epoch()
+            return epoch, self._pause_epoch, self._poll_pcm_locked(True)
+
+    def chained_backlog_bytes(self, user_id: int) -> int:
+        """Unread PCM for a currently granted speaker; don't consume the stream."""
+        with self._lock:
+            self._sync_capture_epoch()
+            if self._paused or user_id not in self._capture_grants:
+                return 0
+            return sum(len(buf) for ssrc, buf in self._buffers.items()
+                       if self._capture_speaker.get(ssrc) == self._ssrc_to_user.get(ssrc) == user_id)
+
+    def _poll_pcm_locked(self, chained: bool) -> list[ChainedPCM]:
+        now = time.monotonic()
+        out = []
+        bytes_per_second = self.SAMPLE_RATE * self.CHANNELS * 2
+        for ssrc, buf in list(self._buffers.items()):
+            idle = now - self._last_packet_time.get(ssrc, now)
+            long_enough = len(buf) >= self.MIN_SPEECH_DURATION * bytes_per_second
+            ended = (chained or long_enough) and idle >= self.SILENCE_THRESHOLD
+            captured = self._capture_speaker.get(ssrc, 0)
+            mapped = self._ssrc_to_user.get(ssrc)
+            if not chained and ended and (user_id := mapped or captured):
+                out.append(ChainedPCM(ssrc, user_id, 0, None, bytes(buf)))
+            if (chained and long_enough and captured and mapped == captured
+                    and not self._paused and ssrc not in self._stream_paused):
+                offset = self._stream_offsets.get(ssrc, 0)
+                pcm = bytes(buf)
+                out.append(ChainedPCM(ssrc, captured, offset, pcm, None))
+                self._stream_offsets[ssrc] = offset + len(pcm)
+                buf.clear()  # GPT-Live streams deltas; it never needs the whole utterance.
+            if ended or idle >= self.SILENCE_THRESHOLD * 2:
+                self._buffers.pop(ssrc, None)
+                self._last_packet_time.pop(ssrc, None)
+                self._capture_speaker.pop(ssrc, None)
+                self._stream_offsets.pop(ssrc, None)
+                self._stream_sequences.pop(ssrc, None)
+                self._stream_paused.discard(ssrc)
+        return out
+
+    def stream_is_current(self, epoch: int, pause: int, ssrc: int, user_id: int) -> bool:
+        with self._lock:
+            return (self._running and not self._paused and epoch == self._sync_capture_epoch()
+                    and pause == self._pause_epoch and self._ssrc_to_user.get(ssrc) == user_id
+                    and user_id in self._capture_grants)
 
     def drain_pending(self) -> list:
         """Return and clear ALL buffered PCM per user (realtime streaming).
@@ -498,6 +671,7 @@ class VoiceReceiver:
         out = []
         max_unmapped = 2 * self.SAMPLE_RATE * self.CHANNELS * 2
         with self._lock:
+            self._sync_capture_epoch()
             for ssrc in list(self._buffers.keys()):
                 buf = self._buffers[ssrc]
                 if not buf:
@@ -516,6 +690,7 @@ class VoiceReceiver:
         """Return buffered utterances that have not yet reached silence."""
         completed = []
         with self._lock:
+            self._sync_capture_epoch()
             ssrc_user_map = dict(self._ssrc_to_user)
             for ssrc, buf in list(self._buffers.items()):
                 # 48kHz, 16-bit, stereo = 192000 bytes/sec
@@ -532,9 +707,45 @@ class VoiceReceiver:
     def discard_pending(self) -> None:
         """Drop buffered PCM that no poll or flush has emitted yet."""
         with self._lock:
-            self._buffers.clear()
-            self._last_packet_time.clear()
-            self._capture_speaker.clear()
+            self._discard_pending_locked()
+
+    def _discard_pending_locked(self) -> None:
+        self._capture_epoch += 1  # also invalidate packets already decoding on the socket thread
+        if self.chained_input:
+            self._decoders.clear()
+        self._buffers.clear()
+        self._last_packet_time.clear()
+        self._capture_speaker.clear()
+        self._stream_offsets.clear()
+        self._stream_sequences.clear()
+        self._stream_paused.clear()
+
+    def _discard_ssrc_locked(self, ssrc: int) -> None:
+        self._decoders.pop(ssrc, None)
+        self._buffers.pop(ssrc, None)
+        self._last_packet_time.pop(ssrc, None)
+        self._capture_speaker.pop(ssrc, None)
+        self._stream_offsets.pop(ssrc, None)
+        self._stream_sequences.pop(ssrc, None)
+        self._stream_paused.discard(ssrc)
+
+    def _sync_capture_epoch(self) -> int:
+        """With the buffer lock held, discard PCM from an old voice transport or channel."""
+        connection = getattr(self._vc, "_connection", None)
+        ws = getattr(connection, "ws", None)
+        udp = getattr(connection, "socket", None)
+        channel = getattr(getattr(self._vc, "channel", None), "id", None)
+        channel_changed = channel != self._capture_channel
+        transport_changed = channel_changed or udp is not self._capture_udp
+        if ws is not self._capture_socket:
+            self._capture_socket = ws
+        if transport_changed:
+            old_channel = self._capture_channel
+            self._capture_channel, self._capture_udp = channel, udp
+            self._discard_pending_locked()
+            if channel != old_channel:
+                self._ssrc_to_user.clear()
+        return self._capture_epoch
 
     # --- PCM -> WAV conversion (for Whisper STT) ---
 

@@ -157,6 +157,8 @@ class GatewayInboundMixin(
         (the ``pre_gateway_dispatch`` hook may have rewritten ``event``)."""
         from gateway.run import _is_slack_ignored_channel
         source = event.source
+        if self._chained_voice_event_is_stale(event):
+            return None
         # getattr(self, ...) throughout: bare test runners build GatewayRunner via object.__new__.
         _config = getattr(self, "config", None)
 
@@ -231,6 +233,8 @@ class GatewayInboundMixin(
         # Authorization reads the transport profile's .env/config: prepare it off the loop (#153063).
         from gateway.profile_scope_prefetch import prefetched_profile_scopes
         async with prefetched_profile_scopes([self._authorization_home_for_source(source)]):
+            if self._chained_voice_event_is_stale(event):
+                return None
             if not self._is_user_authorized_for_source(source):
                 if source.user_id is None:
                     # No user identity (Telegram service messages, channel forwards, anonymous admin
@@ -1427,6 +1431,8 @@ class GatewayInboundMixin(
         # Claim this session before any await: many awaits sit between here and _run_agent
         # registering the real AIAgent; without this sentinel a second message during any of them
         # passes the "already running" guard and spins up a duplicate agent for the same session.
+        if self._chained_voice_event_is_stale(event):
+            return None
         _active_session_lease, _limit_message = self._claim_active_session_slot(_quick_key, source)
         if _limit_message is not None:
             logger.info("Rejecting new active session %s: max_concurrent_sessions reached", _quick_key)

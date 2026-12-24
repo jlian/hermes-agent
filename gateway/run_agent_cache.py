@@ -672,11 +672,12 @@ class GatewayAgentCacheMixin:
         if source.platform != Platform.DISCORD:
             return None
         adapter = self._delivery_adapter_for(source)
-        guild_id = self._voice_call_guild_for(event, source, adapter)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
-        if not (guild_id and adapter and hasattr(adapter, "get_voice_channel_context")):
+        if not (adapter and hasattr(adapter, "get_voice_channel_context")):
             return None
+        # Leaving drops the call's binding, so no guild still has to report the disconnect.
+        guild_id = self._voice_call_guild_for(event, source, adapter)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         try:
-            vc_now = adapter.get_voice_channel_context(guild_id) or ""
+            vc_now = (adapter.get_voice_channel_context(guild_id) or "") if guild_id else ""
         except Exception:
             logger.debug("voice-channel context read failed", exc_info=True)
             return None

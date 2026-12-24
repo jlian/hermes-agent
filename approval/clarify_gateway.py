@@ -125,6 +125,17 @@ def get_pending(clarify_id: str) -> Optional[_ClarifyEntry]:
         return entry if entry is not None and not entry.event.is_set() else None
 
 
+def resolve_spoken_clarify(entry: _ClarifyEntry, response: str, *, actor_id: str, extra=None) -> bool:
+    """Use native card authority and selection semantics without a 'latest card' lookup."""
+    from gateway.approval_actor import clarify_refusal
+
+    with _lock:
+        if get_pending(entry.clarify_id) is not entry or clarify_refusal(entry.clarify_id, actor_id, extra=extra):
+            return False
+        answer, _ = _coerce_text_response_detailed(entry, response)
+        return bool(answer and resolve_gateway_clarify(entry.clarify_id, answer))
+
+
 def get_pending_for_session(session_key: str, *, include_choice_prompts: bool = False) -> Optional[_ClarifyEntry]:
     """Oldest pending entry awaiting free text (open-ended, or after "Other");
     ``include_choice_prompts=True`` returns the oldest unresolved entry of any kind (user
